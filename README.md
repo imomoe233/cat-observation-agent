@@ -245,6 +245,4 @@ PY nas/frame_review_round.py publish --batch wechat-frames-round-01 --task 1 --u
 
 ## 数据与许可证
 
-把真实录像、抽帧、标注、身份配置、模型和运行日志放在 `.gitignore` 覆盖的本地目录中。公开项目示例使用合成数据和占位身份。提交前可以用 `git status --short` 和 `git diff --cached --name-only` 核对文件，尤其是私有名称、服务地址、提示词里的家庭信息和 JSON 配置。
-
-项目代码和文档许可见 [LICENSE.md](LICENSE.md)。模型、第三方依赖与训练素材的使用与分发条款以各自许可证为准。
+把真实录像、抽帧、标注、身份配置、模型和运行日志放在 `.gitignore` 覆盖的本地目录中。公开项目示例使用合成数据和占位符。
