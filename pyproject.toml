@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cat-observation-agent"
+version = "0.1.0"
+description = "家庭多摄像头猫咪观察 Agent"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+gpu = [
+  "ultralytics>=8.4,<9", "openvino>=2025",
+]
+nas = ["numpy>=1.26,<3", "opencv-python-headless>=4.10,<5", "openvino>=2025", "tzdata", "Pillow"]
+agent = [
+  "mcp>=1.28,<2",
+]
+
+[project.scripts]
+cat-observer = "cat_observer.cli:main"
+cat-training = "cat_observer.training_cli:main"
+cat-pipeline = "cat_observer.pipeline_cli:main"
+cat-mcp = "cat_observer.mcp_server:main"
+cat-daily = "cat_observer.daily_cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cat_observer = ["annotation_ui.html"]
+

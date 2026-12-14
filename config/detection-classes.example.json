@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "classes": [
+    {
+      "name": "cat",
+      "display_name": "Cat",
+      "minimum_boxes": 2,
+      "attributes": [
+        {
+          "name": "cat_id",
+          "mutable": false,
+          "input_type": "select",
+          "default_value": "uncertain",
+          "values": [
+            "cat_a",
+            "cat_b",
+            "uncertain"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "sofa",
+      "display_name": "Sofa",
+      "minimum_boxes": 2,
+      "color": "#4f8cff"
+    },
+    {
+      "name": "litter_box",
+      "display_name": "Litter box",
+      "minimum_boxes": 2
+    }
+  ]
+}

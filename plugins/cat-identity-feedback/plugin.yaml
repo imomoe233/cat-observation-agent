@@ -1,0 +1,3 @@
+name: cat-identity-feedback
+version: 1.0.0
+description: 将已授权微信私聊中的小猫巡检编号确认为身份训练样本。

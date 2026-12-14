@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>小猫检测框复核</title>
+  <style>
+    :root{color-scheme:dark;font-family:system-ui,"Microsoft YaHei",sans-serif;background:#111827;color:#f9fafb}
+    *{box-sizing:border-box}body{margin:0}header{padding:12px 18px;background:#1f2937;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    button,select{background:#374151;color:#fff;border:1px solid #6b7280;border-radius:7px;padding:8px 12px}button:hover{background:#4b5563}.primary{background:#047857}.danger{background:#991b1b}
+    main{display:grid;grid-template-columns:minmax(0,1fr) 300px;height:calc(100vh - 64px)}#stage{display:flex;align-items:center;justify-content:center;overflow:auto;background:#030712;padding:12px}
+    canvas{max-width:100%;max-height:100%;border:1px solid #374151;cursor:crosshair}aside{padding:14px;background:#1f2937;overflow:auto}h2{font-size:16px;margin:0 0 10px}.muted{color:#9ca3af;font-size:13px;word-break:break-all}.box{padding:8px;margin:8px 0;background:#111827;border-left:4px solid #facc15;border-radius:4px;display:flex;justify-content:space-between;gap:8px}
+    .row{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.ok{color:#34d399}.warn{color:#fbbf24}@media(max-width:850px){main{grid-template-columns:1fr;grid-template-rows:65vh auto;height:auto}}
+  </style>
+</head>
+<body>
+  <header>
+    <button id="prev">← 上一张</button><button id="next">下一张 →</button>
+    <select id="video"></select><select id="status"><option value="with_boxes" selected>含初始框（优先）</option><option value="unreviewed">全部未复核</option><option value="without_boxes">无初始框（查漏）</option><option value="reviewed">已复核</option><option value="all">全部状态</option></select>
+    <span id="progress"></span>
+  </header>
+  <main>
+    <div id="stage"><canvas id="canvas"></canvas></div>
+    <aside>
+      <h2>猫框复核</h2><div id="path" class="muted"></div><div id="state" class="warn"></div>
+      <p class="muted">鼠标拖拽新增猫框。删除错误框，确认没有猫时点击“标为空图”。A/D切换，Enter保存，Delete撤销最后框。</p>
+      <div id="boxes"></div>
+      <div class="row"><button id="undo">撤销最后框</button><button id="empty" class="danger">标为空图</button></div>
+      <button id="save" class="primary">保存并标记已复核</button>
+      <div id="message" class="muted"></div>
+    </aside>
+  </main>
+  <script>
+    const canvas=document.querySelector('#canvas'),ctx=canvas.getContext('2d'),img=new Image();let all=[],filtered=[],index=0,item=null,boxes=[],start=null;
+    const el=id=>document.querySelector('#'+id),enc=s=>s.split('/').map(encodeURIComponent).join('/');
+    async function init(){const data=await fetch('/api/items').then(r=>r.json());all=data.items;const videos=[...new Set(all.map(x=>x.video_id))];el('video').innerHTML='<option value="all">全部录像</option>'+videos.map(v=>`<option>${v}</option>`).join('');applyFilter();}
+    function applyFilter(){const v=el('video').value,s=el('status').value,current=item?.image;filtered=all.filter(x=>{const statusOk=s==='all'||(s==='with_boxes'&&x.box_count>0&&x.status==='unreviewed')||(s==='without_boxes'&&x.box_count===0&&x.status==='unreviewed')||x.status===s;return(v==='all'||x.video_id===v)&&statusOk});index=Math.max(0,filtered.findIndex(x=>x.image===current));if(index<0)index=0;load();}
+    async function load(){if(!filtered.length){item=null;ctx.clearRect(0,0,canvas.width,canvas.height);el('progress').textContent='没有匹配图片';return}const key=filtered[index];item=await fetch('/api/item/'+enc(key.image)).then(r=>r.json());boxes=(item.boxes||[]).map(x=>({...x,xyxy:[...x.xyxy]}));img.onload=()=>{canvas.width=item.width;canvas.height=item.height;draw()};img.src='/images/'+enc(item.image)+'?t='+Date.now();el('path').textContent=item.image;el('state').textContent=item.status==='reviewed'?'已复核':'未复核';el('progress').textContent=`${index+1} / ${filtered.length}`;renderBoxes();}
+    function draw(){ctx.drawImage(img,0,0,canvas.width,canvas.height);ctx.lineWidth=Math.max(3,canvas.width/320);ctx.font=`${Math.max(16,canvas.width/48)}px sans-serif`;boxes.forEach((b,i)=>{const [x1,y1,x2,y2]=b.xyxy;ctx.strokeStyle='#facc15';ctx.strokeRect(x1,y1,x2-x1,y2-y1);ctx.fillStyle='#facc15';ctx.fillText('cat '+(i+1),x1+3,Math.max(18,y1-5))})}
+    function renderBoxes(){el('boxes').innerHTML=boxes.map((b,i)=>`<div class="box"><span>猫框 ${i+1}<br><small>${b.xyxy.map(x=>Math.round(x)).join(', ')}</small></span><button data-i="${i}">删除</button></div>`).join('');el('boxes').querySelectorAll('button').forEach(b=>b.onclick=()=>{boxes.splice(Number(b.dataset.i),1);draw();renderBoxes()})}
+    function point(e){const r=canvas.getBoundingClientRect();return[(e.clientX-r.left)*canvas.width/r.width,(e.clientY-r.top)*canvas.height/r.height]}
+    canvas.onmousedown=e=>{if(item)start=point(e)};canvas.onmouseup=e=>{if(!start)return;const end=point(e),x1=Math.max(0,Math.min(start[0],end[0])),y1=Math.max(0,Math.min(start[1],end[1])),x2=Math.min(item.width,Math.max(start[0],end[0])),y2=Math.min(item.height,Math.max(start[1],end[1]));start=null;if(x2-x1>4&&y2-y1>4){boxes.push({class_id:0,class_name:'cat',xyxy:[x1,y1,x2,y2],source:'human'});draw();renderBoxes()}};
+    async function save(empty=false){if(!item)return;if(empty)boxes=[];const response=await fetch('/api/annotation',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({image:item.image,status:'reviewed',boxes})});const data=await response.json();if(!response.ok){el('message').textContent=data.error||'保存失败';return}const original=all.find(x=>x.image===item.image);original.status='reviewed';original.box_count=boxes.length;el('message').textContent='已保存';applyFilter();}
+    function move(step){if(!filtered.length)return;index=(index+step+filtered.length)%filtered.length;load()}
+    el('video').onchange=applyFilter;el('status').onchange=applyFilter;el('prev').onclick=()=>move(-1);el('next').onclick=()=>move(1);el('save').onclick=()=>save(false);el('empty').onclick=()=>save(true);el('undo').onclick=()=>{boxes.pop();draw();renderBoxes()};
+    document.onkeydown=e=>{if(e.target.tagName==='SELECT')return;if(e.key.toLowerCase()==='a')move(-1);if(e.key.toLowerCase()==='d')move(1);if(e.key==='Enter')save(false);if(e.key==='Delete'){boxes.pop();draw();renderBoxes()}};init();
+  </script>
+</body>
+</html>

@@ -1,0 +1,348 @@
+"""Queue or retrieve dated replays from Hermes. A NAS worker executes the queue."""
+
+import argparse
+from datetime import date, datetime, timedelta
+from hashlib import sha256
+from math import isfinite
+from pathlib import Path
+import json
+import os
+import re
+from tempfile import TemporaryDirectory
+import time
+from zoneinfo import ZoneInfo
+
+PROJECT = Path(__file__).resolve().parents[1]
+JOB_ROOT = PROJECT / "runs/trajectory"
+CONFIG = PROJECT / "config/realtime.json"
+ZONE = ZoneInfo(os.getenv("CAT_OBSERVER_TIMEZONE", "UTC"))
+GRACE = timedelta(minutes=12)
+DEFAULT_TRAIL = {"transparency": 50.0, "fade_after": 5.0, "jump_distance": 80.0}
+
+
+def trail_value(maximum=None, *, positive=False):
+    def parse(text):
+        value = float(text)
+        if not isfinite(value) or value < 0 or (positive and value == 0) or (
+            maximum is not None and value > maximum
+        ):
+            limit = f"0–{maximum}" if maximum is not None else ("大于 0" if positive else "大于或等于 0")
+            raise argparse.ArgumentTypeError(f"轨迹参数必须是有效数字，范围为 {limit}")
+        return value or 0.0
+    return parse
+
+
+def parse_time(text):
+    fields = text.split(":")
+    if len(fields) not in (2, 3) or any(not field.isdecimal() or len(field) != 2 for field in fields):
+        raise argparse.ArgumentTypeError("时间格式为 HH:MM 或 HH:MM:SS")
+    hour, minute, *seconds = map(int, fields)
+    second = seconds[0] if seconds else 0
+    if hour > 24 or minute > 59 or second > 59 or (hour == 24 and (minute or second)):
+        raise argparse.ArgumentTypeError("时间不在 00:00–24:00 范围内")
+    return hour * 3600 + minute * 60 + second
+
+
+def default_request(day):
+    return {"date": day.isoformat(), "start": 0, "end": 86400, "labels": [],
+            "trail": DEFAULT_TRAIL.copy()}
+
+
+def legacy_request_path(jobs, req):
+    suffix = "" if (req["start"], req["end"], req["labels"]) == (0, 86400, []) else (
+        f"__{req['start']:05d}-{req['end']:05d}__" + ("-".join(req["labels"]) or "all"))
+    trail = req.get("trail", DEFAULT_TRAIL)
+    style = "__trail-v4"
+    if trail != DEFAULT_TRAIL:
+        style += "-" + sha256(json.dumps(trail, sort_keys=True).encode()).hexdigest()[:16]
+    return jobs / (req["date"] + suffix + style)
+
+
+def clock_name(seconds):
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02}{minutes:02}{seconds:02}"
+
+
+def video_job_path(jobs, req):
+    trail = req.get("trail", DEFAULT_TRAIL)
+    if (req["start"], req["end"], req["labels"], trail) == (0, 86400, [], DEFAULT_TRAIL):
+        scope = "daily"
+    else:
+        cats = "cats-" + "-".join(sorted(set(req["labels"]))) if req["labels"] else "all-cats"
+        scope = f"{clock_name(req['start'])}-{clock_name(req['end'])}__{cats}"
+        if trail != DEFAULT_TRAIL:
+            scope += "__style-" + sha256(json.dumps(trail, sort_keys=True).encode()).hexdigest()[:16]
+    return jobs / "videos" / req["date"] / scope
+
+
+def request_path(jobs, req):
+    current = video_job_path(jobs, req)
+    if current.is_dir():
+        return current
+    previous = legacy_request_path(jobs, req)
+    return previous if previous.is_dir() else current
+
+
+def publish_directory(target, request=None):
+    if target.is_dir():
+        return
+    # Publish with final group permissions in one rename so both containers can write.
+    with TemporaryDirectory(prefix=".request-", dir=target.parent) as temporary:
+        staged = Path(temporary)
+        staged.chmod(0o2770)
+        if request is not None:
+            (staged / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        try:
+            staged.rename(target)
+        except OSError:
+            if not target.is_dir():
+                raise
+
+
+def publish(jobs, req):
+    jobs.mkdir(parents=True, exist_ok=True)
+    job = request_path(jobs, req)
+    if not job.is_dir():
+        publish_directory(job.parent.parent)
+        publish_directory(job.parent)
+        publish_directory(job, req)
+    return job
+
+
+def job_date(job):
+    name = job.parent.name if job.parent.parent.name == "videos" else job.name.split("__", 1)[0]
+    return date.fromisoformat(name)
+
+
+def video_jobs(jobs):
+    yield from (job for job in (jobs / "videos").glob("????-??-??/*")
+                if job.is_dir() and not job.name.startswith("."))
+    yield from (job for job in jobs.glob("????-??-??*") if job.is_dir())
+
+
+def status(job):
+    state = job / "state.json"
+    day = job_date(job).isoformat()
+    if state.is_file():
+        payload = json.loads(state.read_text(encoding="utf-8"))
+        if payload["status"] == "running" and "source" not in payload:
+            return {"status": "queued", "date": day, "phase": "awaiting_hourly_index"}
+        return payload
+    return {"status": "queued" if job.is_dir() else "not_requested", "date": day}
+
+
+def write_state(job, **data):
+    state = job / f".state-{os.getpid()}"
+    payload = {"date": job_date(job).isoformat(), "updated_at": datetime.now(ZONE).isoformat(), **data}
+    state.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    state.replace(job / "state.json")
+
+
+def output(job, state):
+    print(json.dumps(state, ensure_ascii=False), flush=True)
+    if state["status"] in ("complete", "partial"):
+        for result in state["completed"].values():
+            filename = result.get("file")
+            if filename and (job / filename).is_file():
+                print(f"MEDIA:{job / filename}", flush=True)
+
+
+def require_recordings(recordings):
+    if not recordings.is_dir() or not os.access(recordings, os.R_OK | os.X_OK):
+        raise RuntimeError(f"录像目录不存在或不可读取：{recordings}")
+
+
+def worker(jobs, recordings, config_path, ffmpeg):
+    from realtime_locator import FrameModels, configured_model, split_enabled
+    from trajectory_index import HOUR, hour_folder, hours, render_cached, write_hour
+    from trajectory_litter import write_daily_visits
+    from trajectory_render import load_models, model_loader
+    config_path = config_path.resolve(strict=True)
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    identity_names = tuple(config["classifier_names"])
+    detector_names = tuple(config["detector_names"])
+    split = split_enabled(config)
+    if not split and (not detector_names or detector_names[0] != "cat"):
+        raise ValueError("标号 0 必须是 cat，并且类别顺序须与检测模型的 metadata.yaml 一致")
+    require_recordings(recordings)
+    jobs.mkdir(parents=True, exist_ok=True)
+    index = jobs / "index"
+    index.mkdir(exist_ok=True)
+    cursor = index / ".next-hour"
+    daily = index / ".next-date"
+    if not cursor.exists():
+        anchor = datetime.now(ZONE) - GRACE
+        anchor = anchor.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+        cursor.write_text(anchor.isoformat(), encoding="utf-8")
+    if not daily.exists():
+        daily.write_text(datetime.fromisoformat(cursor.read_text()).date().isoformat(), encoding="utf-8")
+    models = None
+    previous_versions = None
+    delays = {}
+
+    def versions():
+        keys = ("cat_detector", "furniture_segmenter", "classifier") if split else ("detector", "classifier")
+        return [str(configured_model(config_path, config, key)) for key in keys]
+
+    def run_hour(day, hour, progress):
+        key = day, hour
+        if time.monotonic() < delays.get(key, 0):
+            return False
+        require_recordings(recordings)
+        current_versions = versions()
+
+        def current_models():
+            nonlocal models, previous_versions
+            if current_versions != previous_versions:
+                models = (FrameModels(config_path, config, load=model_loader()) if split else
+                          load_models(*(Path(path) for path in current_versions), identity_names))
+                previous_versions = current_versions
+            return models
+
+        try:
+            write_hour(index, day, hour, recordings, ffmpeg, current_models,
+                       lambda: current_versions, progress, detector_names, config=config)
+            delays.pop(key, None)
+            return True
+        except Exception as error:
+            delays[key] = time.monotonic() + 180
+            progress(index_error=str(error))
+            print(f"{day} {hour:02}:00: {error}", flush=True)
+            return False
+
+    def sealed(day, hour):
+        return datetime.combine(day, datetime.min.time(), ZONE) + timedelta(hours=hour+1) + GRACE <= datetime.now(ZONE)
+
+    def schedule():
+        next_hour = datetime.fromisoformat(cursor.read_text())
+        if not sealed(next_hour.date(), next_hour.hour):
+            return False
+        if not run_hour(next_hour.date(), next_hour.hour, lambda **info: print(info, flush=True)):
+            return False
+        staged = cursor.with_suffix(".tmp-hour")
+        staged.write_text((next_hour + timedelta(hours=1)).isoformat(), encoding="utf-8")
+        staged.replace(cursor)
+        return True
+
+    while True:
+        did_work = schedule()
+        next_day = date.fromisoformat(daily.read_text())
+        if sealed(next_day, 23):
+            publish(jobs, default_request(next_day))
+            staged = daily.with_suffix(".tmp-date")
+            staged.write_text((next_day + timedelta(days=1)).isoformat(), encoding="utf-8")
+            staged.replace(daily)
+        pending = []
+        for job in video_jobs(jobs):
+            try:
+                day = job_date(job)
+            except ValueError:
+                continue
+            state = status(job)
+            if state["status"] in ("queued", "running"):
+                path = job / "request.json"
+                req = json.loads(path.read_text()) if path.exists() else default_request(day)
+                pending.append((req["end"] - req["start"], job, day, req, state))
+        for _, job, day, req, previous_state in sorted(pending):
+            require_recordings(recordings)
+            req.setdefault("trail", DEFAULT_TRAIL.copy())
+            current = (previous_state.get("source") == "recordings-hourly"
+                       and previous_state.get("request", {}).get("trail") == req["trail"])
+            progress = dict(date=req["date"], request=req, source="recordings-hourly",
+                            completed=previous_state.get("completed", {}) if current else {})
+            def report(**fields):
+                progress.update(fields)
+                write_state(job, status="running", **progress)
+            required = list(hours(req["start"], req["end"]))
+            missing = [h for h in required if not (hour_folder(index, day, h) / "ready.json").is_file()]
+            if missing:
+                candidates = [h for h in missing if sealed(day, h)]
+                if candidates:
+                    report(phase="indexing", indexed_hours=len(required)-len(missing), total_hours=len(required))
+                    did_work = run_hour(day, candidates[0], report) or did_work
+                    if did_work:
+                        break
+                else:
+                    write_state(job, status="queued", phase="waiting_for_hour_close",
+                                indexed_hours=len(required)-len(missing), total_hours=len(required), **progress)
+                continue
+            report(phase="rendering", indexed_hours=len(required), total_hours=len(required))
+            try:
+                if req == default_request(day):
+                    write_daily_visits(index, day, identity_names)
+                complete = render_cached(index, day, recordings, job, ffmpeg, req,
+                                         progress["completed"], report, lambda: None,
+                                         camera_rotations=config.get("camera_rotations"))
+                files = sum(bool(item["file"]) for item in complete.values())
+                incomplete = any(item["missing_selected_frames"] or item["index_decode_failed_clips"]
+                                 for item in complete.values())
+                state = ("complete" if files and files == len(complete) and not incomplete
+                         else "partial" if files else "no_video" if complete else "no_recordings")
+                progress["completed"] = complete
+                progress["phase"] = "finished"
+                write_state(job, status=state, sample_fps=3, video_fps=60, **progress)
+            except Exception as error:
+                write_state(job, status="failed", error=str(error), **progress)
+                print(f"{job.relative_to(jobs)}: {type(error).__name__}: {error}", flush=True)
+            did_work = True
+            break
+        if not did_work:
+            time.sleep(3)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=Path, default=JOB_ROOT)
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("submit", "status", "wait", "retry"):
+        child = commands.add_parser(command)
+        child.add_argument("date", type=date.fromisoformat)
+        child.add_argument("--start", type=parse_time, default=0)
+        child.add_argument("--end", type=parse_time, default=86400)
+        child.add_argument("--label", action="append", default=[], help="可重复指定配置中的身份 ID")
+        child.add_argument("--trail-transparency", type=trail_value(100), default=DEFAULT_TRAIL["transparency"],
+                           help="淡化后的透明度百分比（0–100）")
+        child.add_argument("--trail-fade-after", type=trail_value(), default=DEFAULT_TRAIL["fade_after"],
+                           help="画上轨迹后等待淡化的成片播放秒数，随后渐变 1 秒")
+        child.add_argument("--trail-jump-distance", type=trail_value(positive=True),
+                           default=DEFAULT_TRAIL["jump_distance"], help="断开过远连线的像素距离（576×320）")
+    service = commands.add_parser("worker")
+    service.add_argument("--recordings", type=Path, required=True)
+    service.add_argument("--ffmpeg", default="ffmpeg")
+    args = parser.parse_args()
+    if args.command == "worker":
+        worker(args.jobs.resolve(), args.recordings.resolve(), args.config, args.ffmpeg)
+        return
+    if args.date > datetime.now(ZONE).date():
+        parser.error("日期不能晚于今天")
+    if args.start >= args.end:
+        parser.error("开始时间须早于结束时间")
+    if args.label:
+        config = json.loads(args.config.read_text(encoding="utf-8"))
+        if not set(args.label) <= set(config["classifier_names"]) or any(
+            not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", label) for label in args.label
+        ):
+            parser.error("--label 须使用配置中的小写英文身份 ID")
+    req = {"date": args.date.isoformat(), "start": args.start, "end": args.end,
+           "labels": sorted(set(args.label)),
+           "trail": {"transparency": args.trail_transparency, "fade_after": args.trail_fade_after,
+                     "jump_distance": args.trail_jump_distance}}
+    job = publish(args.jobs, req) if args.command == "submit" else request_path(args.jobs, req)
+    if args.command == "retry":
+        previous = status(job)
+        if previous["status"] == "failed":
+            write_state(job, status="queued", source=previous.get("source"),
+                        request=req,
+                        completed=previous.get("completed", {}))
+    state = status(job)
+    if args.command == "wait":
+        while state["status"] in ("queued", "running"):
+            time.sleep(15)
+            state = status(job)
+    output(job, state)
+
+
+if __name__ == "__main__":
+    main()

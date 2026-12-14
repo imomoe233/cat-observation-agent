@@ -1,0 +1,17 @@
+{
+  "segmenter": "",
+  "classifier": "",
+  "segmenter_names": [],
+  "classifier_names": [],
+  "snapshot_base_url": "",
+  "streams": {},
+  "camera_rotations": {},
+  "timezone": "UTC",
+  "detection_confidence": 0.25,
+  "identity_confidence": 0.7,
+  "detector": "",
+  "detector_names": [],
+  "cat_detector": "",
+  "furniture_segmenter": "",
+  "furniture_segmenter_names": []
+}
