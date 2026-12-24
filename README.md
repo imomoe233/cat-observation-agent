@@ -108,6 +108,11 @@ flowchart LR
 | `cat_latest_locations` | `limit` 控制条数，从历史目录读取近期位置 |
 | `cat_timeline` | 按 `date` 和可选的 `track_id` 查询时序观测。`track_id` 是临时轨迹标识 |
 | `cat_daily_summary` | 按 `date` 汇总历史轨迹数据。每日进盆事件与视频由 NAS 作业另行生成 |
+| `cat_camera_status` | 并行探测各路实时流，返回可用、不可达或未知 |
+| `cat_recording_status` | 按日期统计录像分段、首末时间和每路去重时长 |
+| `cat_retrieve_context` | 按身份和日期查私有档案，按关键词排序并给出出处 |
+
+后三项按需启用。配置和验收见 [安装手册](INSTALL.md#可选的机位检查与档案检索)。
 
 实时定位的模型由 NAS 加载，MCP 给 Agent 返回 JSON。位置回答使用同一帧上的猫框、家具轮廓和置信度。相对关系属于二维画面，例如猫框中心在床的分割区域内时，可以回答「画面中在床上」。摄像头抓取失败和身份不确定应分别报告。
 
@@ -181,13 +186,27 @@ export CAT_OBSERVER_TIMEZONE=Etc/UTC
 PY nas/trajectory_job.py --config config/realtime.json worker --recordings private/recordings
 ```
 
-时区与录像文件名里的本地时间保持一致。首次启动从最近已封存的小时开始。整点后 12 分钟开始识别上一小时，写入 `runs/trajectory/index/日期/小时/cam_编号.csv`。拆分模式另存家具轮廓 CSV。默认每秒 3 帧，静止时 1 帧，猫中心进入猫砂盆框后提高到每秒 10 帧。按原录像时间合并跨摄像头重叠区间，日报显示盆内识别帧数和严格超过 5 秒的停留次数，并标明覆盖缺口。`camera_rotations` 可为指定摄像头配置 `180`。渲染读取 CSV 坐标和录像画面，在 `runs/trajectory/videos/日期/daily/` 输出每路 60 FPS 成片，不调用模型。身份不确定的画面跳过。轨迹线宽 1 像素，保留至视频末尾，默认等待 5 个播放秒后用 1 个播放秒渐变至 50% 透明度，跨越 80 像素的点跳过连线。
+时区与录像文件名里的本地时间保持一致。首次启动从最近已封存的小时开始。整点后 12 分钟开始识别上一小时，写入 `runs/trajectory/index/日期/小时/cam_编号.csv`。拆分模式另存家具轮廓 CSV。默认每秒 3 帧，静止时 1 帧，猫中心进入猫砂盆框后提高到每秒 10 帧。按原录像时间合并跨摄像头重叠区间，日报显示盆内识别帧数和严格超过 5 秒的停留次数，并标明覆盖缺口。`camera_rotations` 可为指定摄像头配置 `180`。渲染读取 CSV 坐标和录像画面，在 `runs/trajectory/videos/日期/daily/` 输出每路 60 FPS 成片，不调用模型。身份不确定的画面跳过。轨迹端点和连线同宽，采用 4 像素抗锯齿圆头，检测框加对比描边。轨迹保留至视频末尾，默认等待 5 个播放秒后用 1 个播放秒渐变至 50% 透明度。以 576×320 的索引坐标计算，超过 80 像素的点跳过连线。
+
+每路成片从同一次回放生成两版，文件大小以该次 H.264 CRF 20 参考文件为基准。编码后清理中间文件，实际大小随画面变化。
+
+| 文件 | 用途 | 尺寸和帧率 | 目标大小 |
+| --- | --- | --- | --- |
+| `cam_<ID>.mp4` | NAS 存档 | 1152×700，60 FPS | 约 60% |
+| `cam_<ID>__mobile.mp4` | 微信或 QQ 附件 | 576×350，30 FPS | 约 18% |
+
+`ready.json` 记录候选帧、推理帧和过滤计数。成片只播放符合条件的时间点。60 FPS 是播放帧率，录像时间会跳过被剔除的区间。
 
 ```sh
 PY nas/trajectory_job.py --config config/realtime.json submit 2026-01-01 --start 10:00 --end 10:05 --label cat_a
 PY nas/trajectory_job.py --config config/realtime.json status 2026-01-01 --start 10:00 --end 10:05 --label cat_a
+PY nas/trajectory_job.py list-ready
+PY nas/trajectory_job.py list-ready --before 2026-01-01
+PY nas/trajectory_job.py fetch-ready 2026-01-01 --mobile-only
 PY examples/smoke_trajectory.py
 ```
+
+已生成的轨迹按录像日期分页，每页最多九天。取回时优先使用全天成片。聊天渠道加 `--mobile-only`，只转发命令输出的 `MEDIA:` 附件。历史存档只有原版时，提供保存路径。
 
 查询、等待或重试时带上与提交时相同的日期、过滤条件和样式。省略过滤条件即请求全天。可用 `--trail-transparency`、`--trail-fade-after`、`--trail-jump-distance` 自定义样式。若设置 `CAT_CALICO_IDENTITY` 为一个配置中的身份 ID，该身份按播放时间连续在黑、橘、白之间渐变。安装新的模型后保留旧索引，可按需清理和重跑自己指定的日期。
 
@@ -200,7 +219,7 @@ PY nas/trajectory_qq.py --jobs runs/trajectory --since 2026-01-01T00:00:00+00:00
 PY nas/trajectory_qq.py --jobs runs/trajectory --since 2026-01-01T00:00:00+00:00 --openid "$QQ_PRIVATE_OPENID" --check
 ```
 
-用 Hermes 的 Python 在脚本目录创建可执行的本地包装脚本 `cat-trajectory-qq.sh`。保留第二条命令的参数，改用绝对路径并移除 `--check`。如容器路径与宿主不同，通过 `--display-root` 指定提醒里显示的 NAS 目录。执行 `hermes cron create 'every 5m' --no-agent --script cat-trajectory-qq.sh --deliver local --name cat-trajectory-qq`，然后在定时任务页面核对消息回执。提醒包含 NAS 保存位置和进盆统计。
+用 Hermes 的 Python 在脚本目录创建可执行的本地包装脚本 `cat-trajectory-qq.sh`。保留第二条命令的参数，改用绝对路径并移除 `--check`。如容器路径与宿主不同，通过 `--display-root` 指定提醒里显示的 NAS 目录。执行 `hermes cron create 'every 5m' --no-agent --script cat-trajectory-qq.sh --deliver local --name cat-trajectory-qq`，然后在定时任务页面核对消息回执。提醒包含 NAS 保存位置和进盆统计。配置机位映射后，提醒附上缺路诊断，定时任务也会检查最近完成的小时，把结果保存到 `runs/trajectory/logs/last-camera-check.json`。
 
 ### 本机 GPU 回放与独立历史查询
 
@@ -245,4 +264,4 @@ PY nas/frame_review_round.py publish --batch wechat-frames-round-01 --task 1 --u
 
 ## 数据与许可证
 
-把真实录像、抽帧、标注、身份配置、模型和运行日志放在 `.gitignore` 覆盖的本地目录中。公开项目示例使用合成数据和占位符。
+把真实录像、抽帧、标注、身份配置、模型和运行日志放在 `.gitignore` 覆盖的本地目录中。公开项目示例使用合成数据和占位符。机位与房间映射、猫咪档案和服务地址保存在 `config/realtime.json` 和 `private/`。

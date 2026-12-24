@@ -3,6 +3,8 @@
 from datetime import date, datetime
 from pathlib import Path
 import csv
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import subprocess
 import sys
@@ -13,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "nas"))
 
 from trajectory_index import render_cached, write_hour
-from trajectory_job import default_request, publish, write_state
+from trajectory_job import default_request, fetch_ready_trajectory, publish, ready_date_page, write_state
 from trajectory_litter import daily_visits, write_daily_visits
 from trajectory_qq import pending
 
@@ -60,10 +62,16 @@ def main():
                                  {}, lambda **_: None, lambda: None)["cam_demo"]
         assert rendered["kept_frames"] == calls and rendered["missing_selected_frames"] == 0
         assert (job / rendered["file"]).is_file()
+        assert (job / rendered["mobile_file"]).is_file()
+        for name, dimensions in [(rendered["file"], "1152,700,60/1"), (rendered["mobile_file"], "576,350,30/1")]:
+            info = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                                            "stream=width,height,r_frame_rate", "-of", "csv=p=0", str(job / name)])
+            assert info.decode().strip() == dimensions
         daily_request = default_request(day)
         daily_job = publish(output / "jobs", daily_request)
         video = daily_job / rendered["file"]
         (job / rendered["file"]).replace(video)
+        (job / rendered["mobile_file"]).replace(daily_job / rendered["mobile_file"])
         (index / ".next-date").write_text("2026-01-02", encoding="utf-8")
         write_daily_visits(index, day, ("cat_a", "cat_b"))
         write_state(daily_job, status="complete", phase="finished", source="recordings-hourly",
@@ -71,6 +79,10 @@ def main():
         notices = dict(pending(output / "jobs", datetime.fromisoformat("2026-01-01T00:00:00+00:00")))
         assert "cat_a · 盆内 29 帧 · 停留超过 5 秒 0 次" in notices["2026-01-01"]
         assert video.name in notices["2026-01-01"]
+        assert ready_date_page(output / "jobs", day)["items"][0]["date"] == day.isoformat()
+        with redirect_stdout(StringIO()) as response:
+            fetch_ready_trajectory(output / "jobs", day, mobile_only=True)
+        assert response.getvalue().splitlines()[1:] == [f"MEDIA:{daily_job / rendered['mobile_file']}"]
 
         class DemoModels:
             def objects(self, image, confidence):

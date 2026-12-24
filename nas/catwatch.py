@@ -18,6 +18,7 @@ import numpy as np
 from cat_colors import CALICO_ID, cat_color, text_on_color
 from identity_feedback import FeedbackStore, CONFIRM_WINDOW
 import realtime_locator as locator
+from cat_observer.camera_health import capture, diagnose, load_config
 
 FRAME_SUPPLEMENT_THRESHOLD = 0.70
 ZONE = ZoneInfo(os.getenv("CAT_OBSERVER_TIMEZONE", "UTC"))
@@ -25,12 +26,10 @@ ZONE = ZoneInfo(os.getenv("CAT_OBSERVER_TIMEZONE", "UTC"))
 
 def grab(url):
     try:
-        task = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-i", url,
-             "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "2", "pipe:1"],
-            capture_output=True, check=True, timeout=18,
-        )
-        return datetime.now(ZONE), task.stdout
+        task = capture(url, 18)
+        if task.returncode == 0 and task.stdout:
+            return datetime.now(ZONE), task.stdout
+        return None, b""
     except (subprocess.SubprocessError, OSError):
         return None, b""
 
@@ -65,7 +64,7 @@ def compose_preview(previews):
 def run(config_path, private, *, dry_run=False, show_empty_frames=None):
     config = locator.load_config(config_path)
     models = locator.FrameModels(config_path, config)
-    rtsp = config.get("rtsp_base_url", "rtsp://127.0.0.1:8554").rstrip("/")
+    rtsp = (config.get("rtsp_base_url") or "rtsp://127.0.0.1:8554").rstrip("/")
     streams = {name: f"{rtsp}/{quote(name, safe='')}" for name in config["streams"]}
     preview_dir = (private / "previews").resolve()
     if show_empty_frames is None:
@@ -83,6 +82,7 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
     report = []
     previews = []
     failed = []
+    captured = set()
     detected = 0
     empty_frames = 0
     supplement_candidates = 0
@@ -102,6 +102,7 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
                     failed.append(label)
                     continue
                 jpeg = jpeg_data.tobytes()
+            captured.add(camera)
             detections = models.objects(frame, detection_min)
             furniture = [item for item in detections if item["class_name"] != "cat"]
             candidates = []
@@ -158,16 +159,19 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
                 status += " · 自动保存失败，可回复整图编号补存"
             report.extend([f"📷 {label} ({camera}) · {status}", *lines])
             previews.append((camera, frame))
+    diagnostics = diagnose(load_config(config_path), captured, datetime.now(ZONE).date().isoformat(),
+                           review=private / "frame-review")
     if dry_run:
         return {"cameras": len(streams), "capture_failed": len(failed), "detections": detected,
-                "empty_frames": empty_frames, "frame_supplement_candidates": supplement_candidates}
-    if report or failed:
+                "empty_frames": empty_frames, "frame_supplement_candidates": supplement_candidates, "diagnostics": diagnostics}
+    if report or failed or diagnostics:
         now = datetime.now(ZONE)
         header = [f"🐱 小猫巡检 · {now:%H:%M}"]
         if manual_numbers_shown:
             header.append("有编号的图片可回复数字确认猫咪身份，或回复 F 开头的整图编号留作 CVAT 补框。编号 24 小时内有效。")
         if failed:
             report.append("取帧失败：" + "、".join(failed))
+        report.extend(diagnostics)
         if previews:
             target = preview_dir / f"wechat-boxed-batch-{now:%Y%m%d%H%M%S%f}.jpg"
             if not cv2.imwrite(str(target), compose_preview(previews)):

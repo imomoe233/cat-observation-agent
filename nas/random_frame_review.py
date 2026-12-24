@@ -1,44 +1,21 @@
 """Sample completed NAS recordings into the Frame Supplement queue."""
 
 from argparse import ArgumentParser
-from datetime import datetime, timedelta
+from datetime import date, datetime
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import random
-import re
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 
 PROJECT = Path(__file__).resolve().parents[1]
 SOCKET = ".random-frame.sock"
-CLIP = re.compile(r"(\d{14})-(\d+)\.mp4")
-TZ = ZoneInfo(os.getenv("CAT_OBSERVER_TIMEZONE", "UTC"))
-
-
-def discover(recordings):
-    clips = []
-    today = datetime.now(TZ).date()
-    days = {(today - timedelta(days=ago)).strftime("%Y%m%d") for ago in (0, 1)}
-    for device in recordings.iterdir():
-        if not device.is_dir():
-            continue
-        for camera in device.glob("cam_*"):
-            for day in days:
-                for path in (camera / day).glob("*.mp4"):
-                    match = CLIP.fullmatch(path.name)
-                    if not match or not path.is_file() or not path.resolve().is_relative_to(recordings):
-                        continue
-                    start = datetime.strptime(match[1], "%Y%m%d%H%M%S").replace(tzinfo=TZ).timestamp()
-                    duration = int(match[2])
-                    if duration > 1 and start + duration <= datetime.now(TZ).timestamp():
-                        clips.append((start, start + duration - 1, camera.name, path))
-    return sorted(clips)
+from cat_observer.recordings import TZ, discover, recording_summary
 
 
 def sample_frames(recordings, review, count):
@@ -106,8 +83,12 @@ def serve(recordings, review, socket_group):
         def handle(self):
             self.request.settimeout(5)
             try:
-                count = int(self.rfile.readline(32))
-                result = sample_frames(recordings, review, count)
+                request = self.rfile.readline(32).decode("ascii").strip()
+                if request.startswith("recordings "):
+                    day = date.fromisoformat(request.removeprefix("recordings "))
+                    result = recording_summary(recordings.resolve(strict=True), day)
+                else:
+                    result = sample_frames(recordings, review, int(request))
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                 result = {"error": str(error)}
             self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
@@ -125,6 +106,7 @@ def main():
     parser.add_argument("--count", type=int, help="整个批次的总帧数")
     parser.add_argument("--recordings", type=Path, default=PROJECT / "private/recordings")
     parser.add_argument("--review", type=Path, default=PROJECT / "private/frame-review")
+    parser.add_argument("--config", type=Path, default=PROJECT / "config/realtime.json")
     parser.add_argument("--socket-group", type=int, help="有权提交抽帧请求的本地组")
     args = parser.parse_args()
     if args.command == "serve":
@@ -133,15 +115,29 @@ def main():
     if args.count is None or args.count < 1:
         parser.error("请提供正整数 --count")
     if args.command == "sample":
-        result = sample_frames(args.recordings, args.review, args.count)
+        try:
+            result = sample_frames(args.recordings, args.review, args.count)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            result = {"error": str(error)}
     else:
-        with socket.socket(socket.AF_UNIX) as client:
-            client.connect(str(args.review / SOCKET))
-            client.sendall(f"{args.count}\n".encode())
-            with client.makefile("r", encoding="utf-8") as response:
-                result = json.load(response)
+        try:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(args.review / SOCKET))
+                client.sendall(f"{args.count}\n".encode())
+                with client.makefile("r", encoding="utf-8") as response:
+                    result = json.load(response)
+        except (OSError, ValueError):
+            result = {"error": "抽帧服务未返回结果，原因未知"}
+    from cat_observer.camera_health import diagnose, load_config
+    config = load_config(args.config)
+    if config:
+        window = [datetime.fromisoformat(result[k]) for k in ("from", "to")] if "from" in result else None
+        day = (window[-1] if window else datetime.now(TZ)).date().isoformat()
+        result["diagnostics"] = diagnose(config, result.get("cameras", {}), day, recording_ids=True,
+                                         recordings=args.recordings if args.command == "sample" else None,
+                                         review=args.review)
     if "error" in result:
-        parser.exit(1, result["error"] + "\n")
+        parser.exit(1, json.dumps(result, ensure_ascii=False) + "\n")
     print(json.dumps(result, ensure_ascii=False))
 
 

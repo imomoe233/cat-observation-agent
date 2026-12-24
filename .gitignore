@@ -8,6 +8,8 @@ __pycache__/
 /private/
 /data/
 /history/
+/knowledge/
+/config/camera-map.json
 /models/
 /datasets/
 /training-jobs/

@@ -7,6 +7,8 @@ from math import ceil, hypot
 import os
 import re
 import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 import cv2
@@ -18,56 +20,68 @@ from trajectory_job import DEFAULT_TRAIL
 
 WIDTH, HEIGHT = 576, 320
 SAMPLE_FPS, VIDEO_FPS = 3, 60
-FRAME_BYTES = WIDTH * HEIGHT * 3
+RENDER_SCALE = 2
+RENDER_WIDTH, RENDER_HEIGHT = WIDTH * RENDER_SCALE, HEIGHT * RENDER_SCALE
+TITLE_HEIGHT = 30 * RENDER_SCALE
+TRAIL_LINE_WIDTH = 2 * RENDER_SCALE
+ARCHIVE_SIZE_RATIO, MOBILE_SIZE_RATIO = .60, .18
 
 
 class TrailOverlay:
     """Retain trail pixels and their output frame for one camera."""
 
     def __init__(self, style):
-        self.color = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-        self.drawn_frame = np.full((HEIGHT, WIDTH), -1, dtype=np.int32)
-        self.calico = np.zeros((HEIGHT, WIDTH), dtype=np.uint8)
+        self.color = np.zeros((RENDER_HEIGHT, RENDER_WIDTH, 3), dtype=np.uint8)
+        self.drawn_frame = np.zeros((RENDER_HEIGHT, RENDER_WIDTH), dtype=np.int32)
+        self.coverage = np.zeros((RENDER_HEIGHT, RENDER_WIDTH), dtype=np.uint8)
+        self.calico = np.zeros((RENDER_HEIGHT, RENDER_WIDTH), dtype=bool)
         self.previous = {}
         self.transparency = style["transparency"] / 100
         self.fade_frames = ceil(min(style["fade_after"], 86401) * VIDEO_FPS)
         self.jump_distance = style["jump_distance"]
 
     def add(self, label, center, slot, previous_slot, frame):
-        color = cat_color(label, 0)
-        calico = 255 if label == CALICO_ID else 0
         last = self.previous.get(label)
+        start = center
         if last is not None and last[0] == previous_slot and hypot(
             center[0] - last[1][0], center[1] - last[1][1]
         ) <= self.jump_distance:
-            cv2.line(self.color, last[1], center, color, 1)
-            cv2.line(self.drawn_frame, last[1], center, frame, 1)
-            cv2.line(self.calico, last[1], center, calico, 1)
-        cv2.circle(self.color, center, 2, color, -1)
-        cv2.circle(self.drawn_frame, center, 2, frame, -1)
-        cv2.circle(self.calico, center, 2, calico, -1)
+            start = last[1]
         self.previous[label] = slot, center
 
-    def draw(self, panel, frame):
-        if cv2.countNonZero(self.calico):
-            self.color[self.calico != 0] = cat_color(CALICO_ID, frame / VIDEO_FPS)
-        fade_start = frame - self.fade_frames if self.transparency else 0
-        cv2.copyTo(self.color, cv2.compare(self.drawn_frame, max(0, fade_start), cv2.CMP_GE), panel)
-        if fade_start <= 0:
+        ax, ay = (value * RENDER_SCALE for value in start)
+        bx, by = (value * RENDER_SCALE for value in center)
+        radius = TRAIL_LINE_WIDTH / 2
+        margin = ceil(radius + .5)
+        left, right = max(0, min(ax, bx) - margin), min(RENDER_WIDTH, max(ax, bx) + margin + 1)
+        top, bottom = max(0, min(ay, by) - margin), min(RENDER_HEIGHT, max(ay, by) + margin + 1)
+        if left >= right or top >= bottom:
             return
+        yy, xx = np.ogrid[top:bottom, left:right]
+        dx, dy = bx - ax, by - ay
+        if dx or dy:
+            fraction = np.clip(((xx - ax) * dx + (yy - ay) * dy) / (dx * dx + dy * dy), 0, 1)
+        else:
+            fraction = 0.0
+        distance = np.hypot(xx - ax - fraction * dx, yy - ay - fraction * dy)
+        coverage = np.rint(255 * np.clip(radius + .5 - distance, 0, 1)).astype(np.uint8)
+        mask = coverage != 0
+        region = np.s_[top:bottom, left:right]
+        self.color[region][mask] = cat_color(label, 0)
+        self.drawn_frame[region][mask] = frame
+        np.maximum(self.coverage[region], coverage, out=self.coverage[region])
+        self.calico[region][mask] = label == CALICO_ID
 
-        # Finish the linear fade one playback second after the delay.
-        fade_end = fade_start - VIDEO_FPS
-        if fade_end >= 0 and self.transparency < 1:
-            stale = cv2.inRange(self.drawn_frame, 0, fade_end)
-            if cv2.countNonZero(stale):
-                blended = cv2.addWeighted(panel, self.transparency, self.color, 1 - self.transparency, 0)
-                cv2.copyTo(blended, stale, panel)
-        fading = cv2.findNonZero(cv2.inRange(self.drawn_frame, max(0, fade_end + 1), fade_start - 1))
-        if fading is not None:
-            x, y = fading[:, 0].T
-            transparency = (self.transparency * (fade_start - self.drawn_frame[y, x]) / VIDEO_FPS)[:, None]
-            panel[y, x] = np.rint(panel[y, x] * transparency + self.color[y, x] * (1 - transparency))
+    def draw(self, panel, frame):
+        pixels = cv2.findNonZero(self.coverage)
+        if pixels is None:
+            return
+        x, y = pixels[:, 0].T
+        color = self.color[y, x]
+        color[self.calico[y, x]] = cat_color(CALICO_ID, frame / VIDEO_FPS)
+        fade = np.clip((frame - self.drawn_frame[y, x] - self.fade_frames) / VIDEO_FPS, 0, 1)
+        opacity = (self.coverage[y, x] * (1 - self.transparency * fade) / 255)[:, None]
+        panel[y, x] = np.rint(panel[y, x] * (1 - opacity) + color * opacity)
 
 
 def recordings(root, day):
@@ -86,7 +100,10 @@ def clock(slot, fps=SAMPLE_FPS):
     return f"{seconds // 3600:02}:{seconds % 3600 // 60:02}:{seconds % 60:02}.{ms:03}"
 
 
-def sample_frames(ffmpeg, clips, left, right, counts, slots=None, fps=SAMPLE_FPS, *, rotation=0):
+def sample_frames(ffmpeg, clips, left, right, counts, slots=None, fps=SAMPLE_FPS, *, rotation=0,
+                  size=(WIDTH, HEIGHT)):
+    width, height = size
+    frame_bytes = width * height * 3
     until = left
     for start, end, path in clips:
         first, last = max(start, until), min(end, right)
@@ -103,8 +120,9 @@ def sample_frames(ffmpeg, clips, left, right, counts, slots=None, fps=SAMPLE_FPS
         for hardware in modes:
             options = (["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
                         "-hwaccel_device", device] if hardware else ["-threads", "2"])
-            resize = (f"scale_vaapi=w={WIDTH}:h={HEIGHT},hwdownload,format=nv12" if hardware
-                      else f"scale={WIDTH}:{HEIGHT}:flags=fast_bilinear")
+            flags = "fast_bilinear" if size == (WIDTH, HEIGHT) else "bicubic"
+            resize = (f"scale_vaapi=w={width}:h={height},hwdownload,format=nv12" if hardware
+                      else f"scale={width}:{height}:flags={flags}")
             if rotation == 180:
                 resize += ",hflip,vflip"
             command = [
@@ -117,11 +135,11 @@ def sample_frames(ffmpeg, clips, left, right, counts, slots=None, fps=SAMPLE_FPS
             with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
                 try:
                     for index in range(count):
-                        data = decoder.stdout.read(FRAME_BYTES)
-                        if len(data) != FRAME_BYTES:
+                        data = decoder.stdout.read(frame_bytes)
+                        if len(data) != frame_bytes:
                             break
                         emitted += 1
-                        yield first * fps + index, np.frombuffer(data, np.uint8).reshape((HEIGHT, WIDTH, 3))
+                        yield first * fps + index, np.frombuffer(data, np.uint8).reshape((height, width, 3))
                 finally:
                     decoder.stdout.close()
                     status = decoder.wait()
@@ -134,11 +152,40 @@ def sample_frames(ffmpeg, clips, left, right, counts, slots=None, fps=SAMPLE_FPS
 def start_encoder(ffmpeg, target):
     return subprocess.Popen(
         [ffmpeg, "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-         "-s", f"{WIDTH}x{HEIGHT+30}", "-r", str(VIDEO_FPS), "-i", "pipe:0", "-an",
-         "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-crf", "25",
+         "-s", f"{RENDER_WIDTH}x{RENDER_HEIGHT + TITLE_HEIGHT}", "-r", str(VIDEO_FPS), "-i", "pipe:0", "-an",
+         "-c:v", "libx264", "-threads", "2", "-preset", "superfast", "-crf", "20",
          "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)],
         stdin=subprocess.PIPE,
     )
+
+
+def compress_video(ffmpeg, source, target, bitrate, *, mobile=False):
+    options = [ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(source), "-an",
+               "-c:v", "libx264", "-preset", "superfast", "-threads", "2", "-pix_fmt", "yuv420p",
+               "-b:v", str(bitrate)]
+    if mobile:
+        options += ["-vf", "fps=30,scale=576:350:flags=bicubic"]
+    passlog = ["-passlogfile", str(target.with_suffix(".x264-pass"))]
+    subprocess.run([*options, *passlog, "-pass", "1", "-f", "null", os.devnull], check=True)
+    subprocess.run([*options, *passlog, "-pass", "2", "-movflags", "+faststart", str(target)], check=True)
+
+
+def publish_video(ffmpeg, reference, target, kept_frames, *, mobile):
+    reference_bytes = reference.stat().st_size
+    bits_per_second = reference_bytes * 8 * VIDEO_FPS / kept_frames
+    mobile_target = target.with_name(f"{target.stem}__mobile.mp4")
+    result = {"file": target.name, "reference_bytes": reference_bytes}
+    with TemporaryDirectory(prefix=".compress-", dir=target.parent) as temporary:
+        archive = Path(temporary) / target.name
+        compress_video(ffmpeg, reference, archive, round(bits_per_second * ARCHIVE_SIZE_RATIO))
+        result["archive_bytes"] = archive.stat().st_size
+        if mobile:
+            portable = Path(temporary) / mobile_target.name
+            compress_video(ffmpeg, reference, portable, round(bits_per_second * MOBILE_SIZE_RATIO), mobile=True)
+            result.update(mobile_file=mobile_target.name, mobile_bytes=portable.stat().st_size)
+            portable.replace(mobile_target)
+        archive.replace(target)
+    return result
 
 
 def classified_cats(image, classifier, cats, *, classify=None):
@@ -163,7 +210,8 @@ def classified_cats(image, classifier, cats, *, classify=None):
     return hits, uncertain
 
 
-def render_camera(day, camera, observations, job, ffmpeg, report, left, right, trail=None, timeline_fps=SAMPLE_FPS):
+def render_camera(day, camera, observations, job, ffmpeg, report, left, right, trail=None, timeline_fps=SAMPLE_FPS,
+                  *, mobile=True):
     counts, sightings = Counter(), Counter()
     target = job / f"{camera}.mp4"
     partial = target.with_suffix(".part.mp4")
@@ -173,15 +221,16 @@ def render_camera(day, camera, observations, job, ffmpeg, report, left, right, t
         for slot, image, hits in observations:
             counts["sampled_frames"] += 1
             if monotonic() - last_report >= 30:
-                report(camera=camera, through=clock(slot, timeline_fps), camera_samples=counts["sampled_frames"])
+                report(camera=camera, through=clock(slot, timeline_fps), camera_samples=counts["sampled_frames"],
+                       encoding=None)
                 last_report = monotonic()
             if not hits:
                 counts["uncertain_frames" if hits is None else "no_cat_frames"] += 1
                 continue
-            canvas = np.full((HEIGHT + 30, WIDTH, 3), 20, np.uint8)
+            canvas = np.full((RENDER_HEIGHT + TITLE_HEIGHT, RENDER_WIDTH, 3), 20, np.uint8)
             frame = counts["kept_frames"]
             display_seconds = frame / VIDEO_FPS
-            panel = canvas[30:]
+            panel = canvas[TITLE_HEIGHT:]
             panel[:] = image
             for slug, (_, (x1, y1, x2, y2), *details) in hits.items():
                 sightings[slug] += 1
@@ -190,16 +239,16 @@ def render_camera(day, camera, observations, job, ffmpeg, report, left, right, t
                 overlay.add(slug, center, slot, previous_slot, frame)
             overlay.draw(panel, frame)
             for slug, (_, (x1, y1, x2, y2), *_) in hits.items():
-                center = ((x1 + x2) // 2, (y1 + y2) // 2)
+                x1, y1, x2, y2 = (value * RENDER_SCALE for value in (x1, y1, x2, y2))
                 color = cat_color(slug, display_seconds)
-                text_at = (x1, max(19, y1 - 5))
-                if slug == CALICO_ID:
-                    cv2.rectangle(panel, (x1, y1), (x2, y2), (245, 245, 245), 4)
-                    cv2.putText(panel, slug, text_at, 0, .54, (245, 245, 245), 4, cv2.LINE_AA)
-                cv2.rectangle(panel, (x1, y1), (x2, y2), color, 2)
-                cv2.circle(panel, center, 4, color, -1, cv2.LINE_AA)
-                cv2.putText(panel, slug, text_at, 0, .54, color, 2, cv2.LINE_AA)
-            cv2.putText(canvas, f"{camera}  {day}  {clock(slot, timeline_fps)}", (8, 20), 0, .51, (245, 245, 245), 1)
+                text_at = (x1, max(33, y1 - 8))
+                outline = (245, 245, 245) if max(color) < 85 else (20, 20, 20)
+                cv2.rectangle(panel, (x1, y1), (x2, y2), outline, 6, cv2.LINE_AA)
+                cv2.rectangle(panel, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
+                cv2.putText(panel, slug, text_at, 0, .9, outline, 5, cv2.LINE_AA)
+                cv2.putText(panel, slug, text_at, 0, .9, color, 2, cv2.LINE_AA)
+            cv2.putText(canvas, f"{camera}  {day}  {clock(slot, timeline_fps)}", (16, 40), 0, .95,
+                        (245, 245, 245), 2, cv2.LINE_AA)
             if encoder is None:
                 encoder = start_encoder(ffmpeg, partial)
             encoder.stdin.write(canvas.tobytes())
@@ -211,16 +260,17 @@ def render_camera(day, camera, observations, job, ffmpeg, report, left, right, t
                 encoder.stdin.close()
             finally:
                 status = encoder.wait()
+    products = {"file": None}
     if encoder is not None:
         if status or not partial.stat().st_size:
             raise RuntimeError(f"{camera} FFmpeg 编码失败")
-        partial.replace(target)
+        report(camera=camera, encoding="compressing")
+        products = publish_video(ffmpeg, partial, target, counts["kept_frames"], mobile=mobile)
+        partial.unlink()
     return {
-        **{k: counts[k] for k in ("sampled_frames", "kept_frames", "no_cat_frames",
-                                 "uncertain_frames", "decode_failed_clips")},
-        "unavailable_frames": (right - left) * SAMPLE_FPS - counts["sampled_frames"],
+        "kept_frames": counts["kept_frames"],
         "duration_seconds": counts["kept_frames"] / VIDEO_FPS,
-        "identities": dict(sightings), "file": target.name if encoder is not None else None,
+        "identities": dict(sightings), **products,
     }
 
 

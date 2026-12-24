@@ -12,11 +12,15 @@ from tempfile import TemporaryDirectory
 import time
 from zoneinfo import ZoneInfo
 
+from cat_observer.camera_health import diagnose, load_config
+
 PROJECT = Path(__file__).resolve().parents[1]
 JOB_ROOT = PROJECT / "runs/trajectory"
 CONFIG = PROJECT / "config/realtime.json"
 ZONE = ZoneInfo(os.getenv("CAT_OBSERVER_TIMEZONE", "UTC"))
 GRACE = timedelta(minutes=12)
+ARCHIVE_PAGE_SIZE = 9
+WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 DEFAULT_TRAIL = {"transparency": 50.0, "fade_after": 5.0, "jump_distance": 80.0}
 
 
@@ -121,6 +125,86 @@ def video_jobs(jobs):
     yield from (job for job in jobs.glob("????-??-??*") if job.is_dir())
 
 
+def ready_trajectory_jobs(jobs, day=None):
+    for job in video_jobs(jobs):
+        try:
+            recorded = job_date(job)
+            if day is not None and day != recorded:
+                continue
+            state = status(job)
+        except (FileNotFoundError, ValueError):
+            continue
+        if not state or state.get("status") not in {"complete", "partial"}:
+            continue
+        files = []
+        for result in state.get("completed", {}).values():
+            name = result.get("file")
+            if not name or not re.fullmatch(r"cam_[A-Za-z0-9_-]+\.mp4", name):
+                continue
+            output_path = job / name
+            try:
+                if not output_path.is_symlink() and output_path.is_file() and output_path.stat().st_size:
+                    files.append(output_path)
+            except FileNotFoundError:
+                continue
+        if files:
+            yield recorded, job, state, sorted(set(files))
+
+
+def ready_date_page(jobs, today, before=None):
+    dates = sorted({day for day, *_ in ready_trajectory_jobs(jobs) if before is None or day < before}, reverse=True)
+    items = []
+    for number, day in enumerate(dates[:ARCHIVE_PAGE_SIZE], 1):
+        relative = {0: "今天/", 1: "昨天/"}.get((today - day).days, "")
+        text = f"{day.isoformat()}（{relative}{WEEKDAYS[day.weekday()]}）"
+        items.append({"number": number, "date": day.isoformat(), "text": text})
+    next_before = items[-1]["date"] if len(dates) > ARCHIVE_PAGE_SIZE else None
+    lines = [f"{item['number']}. {item['text']}" for item in items]
+    if next_before:
+        lines.append("10. 下一页（也可手动输入日期）")
+    elif items:
+        lines.append("可回复序号，或手动输入日期 YYYY-MM-DD。")
+    else:
+        lines.append("这一页没有已生成的轨迹。")
+    return {"items": items, "next_before": next_before, "menu": "\n".join(lines)}
+
+
+def attachment(job, result, mobile_only):
+    name = result.get("mobile_file") if mobile_only else (result.get("mobile_file") or result.get("file"))
+    if not name or not re.fullmatch(r"cam_[A-Za-z0-9_-]+\.mp4", name):
+        return None
+    if mobile_only and name != f"{Path(result.get('file') or '').stem}__mobile.mp4":
+        return None
+    video = job / name
+    if video.is_file() and not video.is_symlink() and video.stat().st_size:
+        return video.absolute()
+    return None
+
+
+def fetch_ready_trajectory(jobs, day, *, mobile_only=False, config=None, review=None):
+    ready = sorted(ready_trajectory_jobs(jobs, day), key=lambda item: item[1])
+    daily = [item for item in ready
+             if item[1].name == "daily" or re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:__trail-v\d+)?", item[1].name)]
+    if daily:
+        # Prefer a complete daily result, then the current daily layout.
+        ready = [max(daily, key=lambda item: (item[2]["status"] == "complete",
+                                             item[1].name == "daily", item[2].get("updated_at", "")))]
+    products = [{"directory": job.relative_to(jobs).as_posix(), "status": state["status"],
+                 "files": [path.name for path in files], "cameras": state.get("completed", {})}
+                for _, job, state, files in ready]
+    for product in products:
+        diagnostics = video_diagnostics(config, day.isoformat(), product["cameras"], review)
+        if diagnostics:
+            product.update(status="partial", diagnostics=diagnostics)
+    print(json.dumps({"date": day.isoformat(), "products": products}, ensure_ascii=False), flush=True)
+    for _, job, state, files in ready:
+        for result in state["completed"].values():
+            if job / (result.get("file") or "") in files:
+                video = attachment(job, result, mobile_only)
+                if video:
+                    print(f"MEDIA:{video}", flush=True)
+
+
 def status(job):
     state = job / "state.json"
     day = job_date(job).isoformat()
@@ -139,13 +223,24 @@ def write_state(job, **data):
     state.replace(job / "state.json")
 
 
-def output(job, state):
+def video_diagnostics(config, day, completed, review):
+    captured = {cam for cam, item in completed.items() if item.get("indexed_frames", item.get("file"))}
+    return diagnose(config, captured, day, recording_ids=True, review=review)
+
+
+def output(job, state, *, mobile_only=False, config=None, review=None):
+    if state["status"] in {"complete", "partial", "no_video", "no_recordings"}:
+        diagnostics = video_diagnostics(config, state["date"], state.get("completed", {}), review)
+        if diagnostics:
+            state = dict(state, diagnostics=diagnostics)
+            if state["status"] == "complete":
+                state["status"] = "partial"
     print(json.dumps(state, ensure_ascii=False), flush=True)
     if state["status"] in ("complete", "partial"):
         for result in state["completed"].values():
-            filename = result.get("file")
-            if filename and (job / filename).is_file():
-                print(f"MEDIA:{job / filename}", flush=True)
+            video = attachment(job, result, mobile_only)
+            if video:
+                print(f"MEDIA:{video}", flush=True)
 
 
 def require_recordings(recordings):
@@ -160,6 +255,7 @@ def worker(jobs, recordings, config_path, ffmpeg):
     from trajectory_render import load_models, model_loader
     config_path = config_path.resolve(strict=True)
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    expected = set(config.get("recording_ids", {}).values())
     identity_names = tuple(config["classifier_names"])
     detector_names = tuple(config["detector_names"])
     split = split_enabled(config)
@@ -203,6 +299,11 @@ def worker(jobs, recordings, config_path, ffmpeg):
         try:
             write_hour(index, day, hour, recordings, ffmpeg, current_models,
                        lambda: current_versions, progress, detector_names, config=config)
+            if expected:
+                receipt = json.loads((hour_folder(index, day, hour) / "ready.json").read_text(encoding="utf-8"))
+                observed = {cam for cam, row in receipt["cameras"].items() if row.get("sampled_frames")}
+                if expected - observed:
+                    print(f"{day} {hour:02}:00 录像缺路 {sorted(expected - observed)}", flush=True)
             delays.pop(key, None)
             return True
         except Exception as error:
@@ -275,7 +376,7 @@ def worker(jobs, recordings, config_path, ffmpeg):
                                          progress["completed"], report, lambda: None,
                                          camera_rotations=config.get("camera_rotations"))
                 files = sum(bool(item["file"]) for item in complete.values())
-                incomplete = any(item["missing_selected_frames"] or item["index_decode_failed_clips"]
+                incomplete = bool(expected - complete.keys()) or any(item["missing_selected_frames"] or item["index_decode_failed_clips"]
                                  for item in complete.values())
                 state = ("complete" if files and files == len(complete) and not incomplete
                          else "partial" if files else "no_video" if complete else "no_recordings")
@@ -295,12 +396,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=Path, default=JOB_ROOT)
     parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--review-dir", type=Path, default=PROJECT / "private/frame-review")
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("submit", "status", "wait", "retry"):
         child = commands.add_parser(command)
         child.add_argument("date", type=date.fromisoformat)
         child.add_argument("--start", type=parse_time, default=0)
         child.add_argument("--end", type=parse_time, default=86400)
+        child.add_argument("--mobile-only", action="store_true", help="只返回聊天版附件")
         child.add_argument("--label", action="append", default=[], help="可重复指定配置中的身份 ID")
         child.add_argument("--trail-transparency", type=trail_value(100), default=DEFAULT_TRAIL["transparency"],
                            help="淡化后的透明度百分比（0–100）")
@@ -308,12 +411,24 @@ def main():
                            help="画上轨迹后等待淡化的成片播放秒数，随后渐变 1 秒")
         child.add_argument("--trail-jump-distance", type=trail_value(positive=True),
                            default=DEFAULT_TRAIL["jump_distance"], help="断开过远连线的像素距离（576×320）")
+    catalog = commands.add_parser("list-ready")
+    catalog.add_argument("--before", type=date.fromisoformat)
+    fetch = commands.add_parser("fetch-ready")
+    fetch.add_argument("date", type=date.fromisoformat)
+    fetch.add_argument("--mobile-only", action="store_true")
     service = commands.add_parser("worker")
     service.add_argument("--recordings", type=Path, required=True)
     service.add_argument("--ffmpeg", default="ffmpeg")
     args = parser.parse_args()
     if args.command == "worker":
         worker(args.jobs.resolve(), args.recordings.resolve(), args.config, args.ffmpeg)
+        return
+    if args.command == "list-ready":
+        print(json.dumps(ready_date_page(args.jobs, datetime.now(ZONE).date(), args.before), ensure_ascii=False))
+        return
+    config = load_config(args.config)
+    if args.command == "fetch-ready":
+        fetch_ready_trajectory(args.jobs, args.date, mobile_only=args.mobile_only, config=config, review=args.review_dir)
         return
     if args.date > datetime.now(ZONE).date():
         parser.error("日期不能晚于今天")
@@ -341,7 +456,7 @@ def main():
         while state["status"] in ("queued", "running"):
             time.sleep(15)
             state = status(job)
-    output(job, state)
+    output(job, state, mobile_only=args.mobile_only, config=config, review=args.review_dir)
 
 
 if __name__ == "__main__":

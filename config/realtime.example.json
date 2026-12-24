@@ -5,6 +5,8 @@
   "classifier_names": [],
   "snapshot_base_url": "",
   "streams": {},
+  "recording_ids": {},
+  "rtsp_base_url": "",
   "camera_rotations": {},
   "timezone": "UTC",
   "detection_confidence": 0.25,

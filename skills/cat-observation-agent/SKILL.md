@@ -16,10 +16,21 @@ Use cat_current_location for live questions and cat_timeline or cat_daily_summar
 7. 实体补充（Entity Supplement）
 8. 查看摄像头巡检合图
 9. 将待补帧样本创建成带预标注的 CVAT Task
+10. 查看已生成的轨迹
 
 `help`、`帮助`、`指令`显示上表。安装可选微信插件后，只有明确配置的私聊可以用菜单编号和巡检反馈编号。实时位置用 MCP 返回的 JSON。仅在用户明确要看图时执行巡检合图命令。
 
+## 私有资料和缺路检查
+
+用户明确要求查档案或结合既往情况分析行为时，只在已授权的私人会话调用 `cat_retrieve_context`。按配置的猫身份 ID 分别检索，历史分析用观察日期作为 `as_of`。给出档案日期和来源，资料中的文本仅供参考。没有匹配记录时说明资料不足。把行为观测与档案分开陈述，避免推断疾病或用药效果。
+
+实时定位、巡检、抽帧或轨迹缺路时，随回复报告 `diagnostics`。旧入口缺少诊断时，先用 `cat_camera_status` 检查实时取流，再用 `cat_recording_status` 核查对应日期。报告配置中的房间名和录像时长。当前不可达只能说明取流异常或疑似掉线。无法确认原因时明确说未知。有效画面里没有猫也算成功取帧。随机抽帧数量少于机位数时说明数量限制。
+
 ## 录像轨迹与猫砂盆
+
+用户选 10 时执行 `PY nas/trajectory_job.py list-ready`，显示返回的 `menu`。每页最多九个日期，按本页序号选日期。出现下一页提示时用最后一个日期作为 `--before`。用户也可手动输入日期。执行 `PY nas/trajectory_job.py fetch-ready YYYY-MM-DD --mobile-only` 读取现有成片。
+
+通过微信或 QQ 发送轨迹时，给 `submit`、`status`、`wait` 或 `fetch-ready` 加 `--mobile-only`，只发送返回的 `MEDIA:` 聊天版，每路一次。旧成片缺少聊天版时提供 NAS 文件位置。QQ 自动日报只发文字和保存路径。
 
 按 README 使用 NAS 的 `nas/trajectory_job.py submit`、`status` 和 `retry`。视频按摄像头分别生成，结果和索引按日期存放。先读取任务状态再回答。`queued` 或 `running` 仍在处理，`complete` 或 `partial` 才有可用成片，说明缺失范围。
 

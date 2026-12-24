@@ -66,6 +66,8 @@ def main():
         run(python, "nas/trajectory_job.py", "--help")
         run(python, "examples/smoke_trajectory.py")
         write_if_missing(ROOT / "config/realtime.json", (ROOT / "config/realtime.example.json").read_text(encoding="utf-8"))
+        (ROOT / "private/knowledge").mkdir(parents=True, exist_ok=True)
+        print("Optional private tools: see INSTALL.md for camera mapping and knowledge files.")
         print("To use live data, fill config/realtime.json before starting the NAS services.")
     if args.role == "workstation":
         run(python, "examples/smoke_training.py")

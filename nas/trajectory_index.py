@@ -13,7 +13,7 @@ import numpy as np
 from offline_inference import detect_classes
 from trajectory_litter import TIMELINE_FPS
 from trajectory_render import (
-    HEIGHT, SAMPLE_FPS, WIDTH, classified_cats, clock, recordings, render_camera, sample_frames,
+    HEIGHT, RENDER_HEIGHT, RENDER_WIDTH, SAMPLE_FPS, WIDTH, classified_cats, clock, recordings, render_camera, sample_frames,
 )
 
 HOUR = 3600
@@ -134,7 +134,7 @@ def replay_frames(ffmpeg, clips, left, right, counts, slots, windows, replay_fps
         step = TIMELINE_FPS // fps
         requested = {tick // step for tick in ticks}
         for slot, image in sample_frames(ffmpeg, clips, start, end, counts, slots=sorted(requested),
-                                         fps=fps, rotation=rotation):
+                                         fps=fps, rotation=rotation, size=(RENDER_WIDTH, RENDER_HEIGHT)):
             if slot in requested:
                 yield slot * step, image
 
@@ -277,8 +277,6 @@ def render_cached(index, day, root, job, ffmpeg, request, completed, report, bet
                                      counts, between_hours, rotation=rotations.get(camera, 0))
         result = render_camera(day, camera, stream, job, ffmpeg, report, request["start"], request["end"],
                                request.get("trail"), timeline_fps=TIMELINE_FPS)
-        for field in ("sampled_frames", "no_cat_frames", "uncertain_frames", "unavailable_frames"):
-            result.pop(field)
         result.update({key: counts[key] for key in (
             "indexed_frames", "litter_analyzed_frames", "eligible_frames", "changed_source_hours", "decode_failed_clips",
             "index_decode_failed_clips")})

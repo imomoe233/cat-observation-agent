@@ -13,15 +13,54 @@ from urllib.request import urlopen
 
 from .history import DEFAULT_HISTORY_DIR, ObservationHistory
 from .query_tools import call_tool
+from . import camera_health
+from .knowledge import retrieve
 
 
-def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bool = False):
+def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bool = False,
+                 knowledge_dir: Path | None = None, camera_config: Path | None = None,
+                 recordings_dir: Path | None = None, review_dir: Path | None = None):
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as error:
         raise RuntimeError("请在独立Agent环境安装 mcp>=1.20,<2") from error
 
     server = FastMCP("family-cat-observer")
+    config = camera_health.load_config(camera_config) if camera_config else None
+    if camera_config and not config:
+        raise ValueError("请填写 streams 和 recording_ids")
+
+    if config:
+        @server.tool()
+        def cat_camera_status() -> dict[str, Any]:
+            """实时探测配置中的摄像头，返回各路取流状态与原因。"""
+            return camera_health.camera_status(config)
+
+        @server.tool()
+        def cat_recording_status(date: str) -> dict[str, Any]:
+            """按 YYYY-MM-DD 查询各路已保存录像的分段、首末时间和去重时长。"""
+            try:
+                return camera_health.recording_status(config, date, recordings=recordings_dir, review=review_dir)
+            except json.JSONDecodeError:
+                return {"status": "unknown", "message": "录像服务返回异常，原因未知"}
+            except ValueError:
+                return {"status": "error", "message": "日期格式为 YYYY-MM-DD"}
+            except OSError:
+                return {"status": "unknown", "message": "无法读取录像目录，原因未知"}
+
+    if knowledge_dir is not None:
+        @server.tool()
+        def cat_retrieve_context(cat_name: str, query: str = "", category: str | None = None,
+                                 start_date: str | None = None, as_of: str | None = None,
+                                 limit: int = 5) -> dict[str, Any]:
+            """仅限授权私聊。按身份 ID、日期和关键词检索私有档案，返回资料原文及出处。"""
+            try:
+                return retrieve(knowledge_dir, cat_name, query=query, category=category,
+                                start_date=start_date, as_of=as_of, limit=limit)
+            except ValueError as error:
+                return {"status": "error", "message": str(error)}
+            except OSError:
+                return {"status": "error", "message": "无法读取档案"}
 
     @server.tool()
     def cat_current_location(cat_name: str = "全部") -> dict[str, Any]:
@@ -33,8 +72,18 @@ def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bo
             return {"status": "found" if observations else "not_found", "quality": "synthetic_demo",
                     "observations": observations}
         endpoint = (realtime_url or os.environ.get("CAT_REALTIME_URL") or "http://127.0.0.1:8787").rstrip("/")
-        with urlopen(f"{endpoint}/locate?{urlencode({'cat_name': cat_name})}", timeout=45) as response:
-            return json.loads(response.read().decode("utf-8"))
+        try:
+            with urlopen(f"{endpoint}/locate?{urlencode({'cat_name': cat_name})}", timeout=45) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except (OSError, ValueError):
+            result = {"status": "error", "message": "实时定位服务不可用"}
+        if config:
+            from datetime import datetime
+            captured = {row["stream"] for row in result.get("camera_status", []) if row.get("capture") == "ok"}
+            day = datetime.now(camera_health.TZ).date().isoformat()
+            result["diagnostics"] = camera_health.diagnose(config, captured, day,
+                                                           recordings=recordings_dir, review=review_dir)
+        return result
 
     @server.tool()
     def cat_latest_locations(limit: int = 10) -> dict[str, Any]:
@@ -83,14 +132,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--history-dir", type=Path, default=DEFAULT_HISTORY_DIR)
     parser.add_argument("--realtime-url", default=None, help="实时定位服务地址")
     parser.add_argument("--demo", action="store_true", help="使用合成实时位置，不连接摄像头或 NAS")
+    parser.add_argument("--knowledge-dir", type=Path, help="私有猫咪档案目录")
+    parser.add_argument("--camera-config", type=Path, help="包含实时流和录像编号映射的配置文件")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--recordings-dir", type=Path, help="只读录像根目录")
+    source.add_argument("--review-dir", type=Path, help="与抽帧服务共享的本地套接字目录")
     parser.add_argument("--transport", choices=["stdio"], default="stdio")
     parser.add_argument("--self-test", action="store_true", help="用官方客户端列出并调用工具后退出")
     arguments = parser.parse_args(argv)
+    if arguments.demo and (arguments.knowledge_dir or arguments.camera_config):
+        parser.error("演示模式仅使用合成数据")
+    if arguments.camera_config and not (arguments.recordings_dir or arguments.review_dir):
+        parser.error("启用机位检查时请指定 --recordings-dir 或 --review-dir")
     if arguments.self_test:
         result = asyncio.run(verify_server(arguments.history_dir.resolve()))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return int(result["status"] != "ok")
-    server = build_server(arguments.history_dir.resolve(), arguments.realtime_url, demo=arguments.demo)
+    server = build_server(arguments.history_dir.resolve(), arguments.realtime_url, demo=arguments.demo,
+                          knowledge_dir=arguments.knowledge_dir, camera_config=arguments.camera_config,
+                          recordings_dir=arguments.recordings_dir, review_dir=arguments.review_dir)
     server.run(transport=arguments.transport)
     return 0
 

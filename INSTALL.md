@@ -37,4 +37,36 @@
 2. 更新客户端的 MCP 条目。移除演示参数 `--demo`，填入 `--realtime-url` 和真实的 `--history-dir`。地址与路径以 **运行 MCP 子进程的环境** 为准。只做实时查询时可以给历史目录留一个空的本地路径。
 3. 有录像时按 README 启动 NAS worker，并用几分钟的短窗口验证采样、CSV、成片。设备、权重和命令故障优先按 [README 的常见问题](README.md#常见问题)排查。
 
+## 可选的机位检查与档案检索
+
+在 `config/realtime.json` 中为每个实时流填一个显示名和录像目录名。按实际配置替换以下示例，保留原有模型字段。所有进程使用同一 `CAT_OBSERVER_TIMEZONE`，与录像文件名的时区一致。默认 UTC。
+
+```json
+{
+  "streams": {"camera_1": "room_a", "camera_2": "room_b", "camera_3": "room_c"},
+  "recording_ids": {"camera_1": "cam_a", "camera_2": "cam_b", "camera_3": "cam_c"},
+  "rtsp_base_url": "rtsp://127.0.0.1:8554"
+}
+```
+
+在真实部署的 MCP 客户端配置中添加 `--camera-config` 和配置文件绝对路径，再选择一种录像访问方式。
+
+- MCP 能直接读录像目录时，添加 `--recordings-dir` 和只读目录绝对路径。
+- 使用 Linux 抽帧服务时，添加 `--review-dir` 和共享套接字目录绝对路径。以下示例使用默认目录供巡检和轨迹查询检查录像。
+
+```sh
+PY nas/random_frame_review.py serve --recordings private/recordings --review private/frame-review
+```
+
+运行 MCP 的账号需要读取私有配置，使用套接字时还需有权连接该套接字。重载客户端后调用 `cat_camera_status` 和 `cat_recording_status`，核对流名、录像编号和时长。后者使用 `date=YYYY-MM-DD`，按非空且已结束的 MP4 文件名统计。跨午夜片段只计当天部分，同一路重叠时段只算一次。各路合计可以超过 24 小时。取帧缺路时查看 `diagnostics`。
+
+仅在授权的私人部署中加 `--knowledge-dir` 和 `private/knowledge` 的绝对路径。每只猫一个 UTF-8 JSONL 文件，文件名使用配置里的小写英文身份 ID，例如 `cat_a.jsonl`。每行一条事实，类别为特点、疫苗、绝育、健康、用药或其他。下面是虚构记录。
+
+```jsonl
+{"date":"2026-01-01","category":"特点","text":"习惯在午后休息。"}
+{"date":"2026-01-02","category":"健康","text":"当日观察到打喷嚏。"}
+```
+
+用 `cat_retrieve_context` 传入 `cat_name`、可选 `category`、`query`、`start_date` 和 `as_of`。按猫和日期过滤后，用本地 TF-IDF 排序，空查询按日期倒序。结果包含来源文件名和行号。档案修改后下次查询即生效。执行 `PY examples/smoke_mcp.py` 可验证工具发现和合成数据检索。
+
 撤销时使用客户端自己的方式移除该 MCP 条目并重载。训练、录像及模型数据保留在安装者自己的目录。

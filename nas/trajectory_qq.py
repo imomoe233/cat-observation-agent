@@ -2,17 +2,41 @@
 
 import argparse
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import re
 
-from trajectory_job import JOB_ROOT, default_request, job_date, request_path
+from trajectory_job import CONFIG, JOB_ROOT, PROJECT, default_request, job_date, request_path, video_diagnostics
+from cat_observer.camera_health import load_config
 from trajectory_litter import LONG_STAY_SECONDS, REPORT_NAME, REPORT_VERSION
 
 
-def pending(jobs, since, display_root=None):
+def check_latest_hour(jobs, config, review):
+    """Check new hourly results once, independently of daily messages."""
+    cursor = jobs / "index/.next-hour"
+    if not config or not cursor.is_file():
+        return
+    hour = datetime.fromisoformat(cursor.read_text().strip()) - timedelta(hours=1)
+    day = hour.date().isoformat()
+    receipt = jobs / "index" / day / f"{hour.hour:02d}" / "ready.json"
+    if not receipt.is_file():
+        return
+    report = jobs / "logs/last-camera-check.json"
+    if report.is_file() and json.loads(report.read_text(encoding="utf-8")).get("hour") == hour.isoformat():
+        return
+    cameras = json.loads(receipt.read_text(encoding="utf-8"))["cameras"]
+    observed = {cam: {"indexed_frames": row.get("sampled_frames", 0)} for cam, row in cameras.items()}
+    diagnostics = video_diagnostics(config, day, observed, review)
+    report.parent.mkdir(exist_ok=True)
+    staged = report.with_suffix(".tmp")
+    staged.write_text(json.dumps({"hour": hour.isoformat(), "diagnostics": diagnostics}, ensure_ascii=False),
+                      encoding="utf-8")
+    staged.replace(report)
+
+
+def pending(jobs, since, display_root=None, *, config=None, review=None, receipts=None):
     daily_cursor = jobs / "index" / ".next-date"
     if not daily_cursor.is_file():
         return
@@ -22,6 +46,8 @@ def pending(jobs, since, display_root=None):
     for status_path in sorted(candidates, key=lambda path: job_date(path.parent)):
         job = status_path.parent
         day = job_date(job)
+        if receipts and any((receipts / f"{day}{suffix}.json").exists() for suffix in ("", "__trail-v4")):
+            continue
         request = default_request(day)
         if day >= scheduled_before or job != request_path(jobs, request):
             continue
@@ -32,11 +58,14 @@ def pending(jobs, since, display_root=None):
                 or datetime.fromisoformat(state["updated_at"]) < since):
             continue
         filenames = [result["file"] for result in state["completed"].values() if result.get("file")]
-        videos = sorted(job / name for name in filenames if re.fullmatch(r"cam_[a-zA-Z0-9]+\.mp4", name))
+        videos = sorted(job / name for name in filenames if re.fullmatch(r"cam_[a-zA-Z0-9_-]+\.mp4", name))
         if videos and len(videos) == len(filenames) and all(p.is_file() and p.stat().st_size for p in videos):
             report = jobs / "index" / day.isoformat() / REPORT_NAME
             visits = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None
-            yield day.isoformat(), reminder(day, (display_root or jobs) / job.relative_to(jobs), videos, state["status"], visits)
+            diagnostics = video_diagnostics(config, day.isoformat(), state["completed"], review)
+            status = "partial" if diagnostics else state["status"]
+            message = reminder(day, (display_root or jobs) / job.relative_to(jobs), videos, status, visits)
+            yield day.isoformat(), "\n".join([message, *diagnostics])
 
 
 def reminder(day, job, videos, status, visits):
@@ -83,7 +112,7 @@ def qq_settings(hermes_home, openid):
     return app_id, secret
 
 
-async def deliver(jobs, since, openid, hermes_home, display_root=None):
+async def deliver(jobs, since, openid, hermes_home, display_root=None, *, config=None, review=None):
     import fcntl
     import httpx
 
@@ -95,9 +124,11 @@ async def deliver(jobs, since, openid, hermes_home, display_root=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        notices = [(day, content) for day, content in pending(jobs, since, display_root)
-                   if not (receipts / f"{day}.json").exists()
-                   and not (receipts / f"{day}__trail-v4.json").exists()]
+        try:
+            check_latest_hour(jobs, config, review)
+        except (OSError, ValueError, KeyError):
+            print("小时机位检查失败，原因未知", flush=True)
+        notices = list(pending(jobs, since, display_root, config=config, review=review, receipts=receipts))
         if not notices:
             return
         async with httpx.AsyncClient(timeout=20) as client:
@@ -122,6 +153,8 @@ async def deliver(jobs, since, openid, hermes_home, display_root=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=Path, default=JOB_ROOT)
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--review-dir", type=Path, default=PROJECT / "private/frame-review")
     parser.add_argument("--display-root", type=Path, help="在提醒中显示的 NAS 目录")
     parser.add_argument("--since", type=datetime.fromisoformat, required=True)
     parser.add_argument("--openid")
@@ -131,7 +164,7 @@ def main():
     if args.since.tzinfo is None:
         parser.error("--since 必须包含时区偏移")
     if args.dry_run:
-        for _, content in pending(args.jobs, args.since, args.display_root):
+        for _, content in pending(args.jobs, args.since, args.display_root, config=load_config(args.config), review=args.review_dir):
             print(content, end="\n\n")
         return
     if not re.fullmatch(r"[0-9a-zA-Z_-]{16,128}", args.openid or ""):
@@ -143,7 +176,8 @@ def main():
         print("QQ 私聊目标及发件配置检查通过")
         return
     try:
-        asyncio.run(deliver(args.jobs, args.since, args.openid, hermes_home, args.display_root))
+        asyncio.run(deliver(args.jobs, args.since, args.openid, hermes_home, args.display_root,
+                            config=load_config(args.config), review=args.review_dir))
     except Exception as error:
         status = getattr(getattr(error, "response", None), "status_code", None)
         print(f"QQ 私聊投递未确认，提醒仍待发送（{type(error).__name__}{f' HTTP {status}' if status else ''}）")

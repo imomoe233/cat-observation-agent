@@ -14,7 +14,7 @@ gpu = [
 ]
 nas = ["numpy>=1.26,<3", "opencv-python-headless>=4.10,<5", "openvino>=2025", "tzdata", "Pillow"]
 agent = [
-  "mcp>=1.28,<2",
+  "mcp>=1.28,<2", "tzdata",
 ]
 
 [project.scripts]
