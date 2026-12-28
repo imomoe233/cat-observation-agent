@@ -18,10 +18,10 @@ SOCKET = ".random-frame.sock"
 from cat_observer.recordings import TZ, discover, recording_summary
 
 
-def sample_frames(recordings, review, count):
+def sample_frames(recordings, review, count, aliases=None):
     if type(count) is not int or count < 1:
         raise ValueError("抽帧数必须是正整数")
-    clips = discover(recordings.resolve(strict=True))
+    clips = discover(recordings.resolve(strict=True), aliases)
     if not clips:
         raise ValueError("最近两天没有找到已写完的录像")
     end = max(clip[1] for clip in clips)
@@ -72,7 +72,7 @@ def sample_frames(recordings, review, count):
             "to": datetime.fromtimestamp(end, TZ).isoformat(timespec="seconds")}
 
 
-def serve(recordings, review, socket_group):
+def serve(recordings, review, socket_group, aliases=None):
     from socketserver import StreamRequestHandler, UnixStreamServer
 
     review.mkdir(parents=True, exist_ok=True)
@@ -86,9 +86,9 @@ def serve(recordings, review, socket_group):
                 request = self.rfile.readline(32).decode("ascii").strip()
                 if request.startswith("recordings "):
                     day = date.fromisoformat(request.removeprefix("recordings "))
-                    result = recording_summary(recordings.resolve(strict=True), day)
+                    result = recording_summary(recordings.resolve(strict=True), day, aliases)
                 else:
-                    result = sample_frames(recordings, review, int(request))
+                    result = sample_frames(recordings, review, int(request), aliases)
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                 result = {"error": str(error)}
             self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
@@ -109,14 +109,17 @@ def main():
     parser.add_argument("--config", type=Path, default=PROJECT / "config/realtime.json")
     parser.add_argument("--socket-group", type=int, help="有权提交抽帧请求的本地组")
     args = parser.parse_args()
+    from cat_observer.camera_health import diagnose, load_config, room_names
+    config = load_config(args.config)
+    aliases = (config or {}).get("recording_aliases")
     if args.command == "serve":
-        serve(args.recordings, args.review, args.socket_group)
+        serve(args.recordings, args.review, args.socket_group, aliases)
         return
     if args.count is None or args.count < 1:
         parser.error("请提供正整数 --count")
     if args.command == "sample":
         try:
-            result = sample_frames(args.recordings, args.review, args.count)
+            result = sample_frames(args.recordings, args.review, args.count, aliases)
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             result = {"error": str(error)}
     else:
@@ -128,9 +131,9 @@ def main():
                     result = json.load(response)
         except (OSError, ValueError):
             result = {"error": "抽帧服务未返回结果，原因未知"}
-    from cat_observer.camera_health import diagnose, load_config
-    config = load_config(args.config)
     if config:
+        names = room_names(config)
+        result["rooms"] = {cam: names.get(cam, cam) for cam in result.get("cameras", {})}
         window = [datetime.fromisoformat(result[k]) for k in ("from", "to")] if "from" in result else None
         day = (window[-1] if window else datetime.now(TZ)).date().isoformat()
         result["diagnostics"] = diagnose(config, result.get("cameras", {}), day, recording_ids=True,

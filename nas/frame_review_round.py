@@ -1,7 +1,7 @@
 """Batch Frame Supplement images into CVAT and publish completed annotations."""
 
 from argparse import ArgumentParser, Namespace
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 import json
 import os
@@ -18,13 +18,15 @@ from zoneinfo import ZoneInfo
 from cvat_round import CVAT, create, export
 
 
-def stage_batch(review, rounds, batch):
+def stage_batch(review, rounds, batch, hard_date=None, *, queue="frames"):
     if not re.fullmatch(r"wechat-frames-[a-zA-Z0-9_-]+", batch):
         raise ValueError("批次名须以 wechat-frames- 开头，仅用英文、数字、短横线或下划线")
     output = rounds / batch
     manifest = output / "labeling-manifest.json"
     if manifest.is_file():
         return manifest
+    if hard_date:
+        queue = "hard"
     used = set()
     for older in rounds.glob("wechat-frames-*/labeling-manifest.json"):
         used.update(row["export_name"] for row in json.loads(older.read_text(encoding="utf-8"))["items"])
@@ -34,12 +36,19 @@ def stage_batch(review, rounds, batch):
         images = stage / "images"
         images.mkdir(parents=True)
         source_dir = review / "images"
-        manifests = (*source_dir.glob("wechat-frame-F*.json"), *source_dir.glob("random-*/*.json"))
+        if hard_date:
+            manifests = (source_dir / f"hard-{hard_date:%Y%m%d}").glob("*.json")
+        elif queue == "hard":
+            manifests = source_dir.glob("hard-*/*.json")
+        else:
+            manifests = (*source_dir.glob("wechat-frame-F*.json"), *source_dir.glob("random-*/*.json"))
         for path in sorted(manifests):
             name = path.with_suffix(".jpg").name
             if name in used:
                 continue
             row = json.loads(path.read_text(encoding="utf-8"))
+            if (row.get("source") == "trajectory_hard") != (queue == "hard"):
+                raise ValueError("样本类型与队列不一致")
             source = path.with_suffix(".jpg")
             if row["image"] != name or sha256(source.read_bytes()).hexdigest() != row["sha256"]:
                 raise ValueError(f"原图校验失败：{name}")
@@ -128,8 +137,14 @@ def import_prelabels(api, task, classes, predictions):
     return len(shapes)
 
 
+def task_name(manifest):
+    batch = manifest.parent.name
+    # 保留历史批次的名称，以便按原任务号发布。
+    return f"{'离散点' if batch.startswith('wechat-frames-hard-') else '微信整图'} {batch}"
+
+
 def create_prelabelled_task(api, manifest, classes, predictions):
-    name = f"微信整图 {manifest.parent.name}"
+    name = task_name(manifest)
     receipt = manifest.with_name("prelabels-imported.json")
     existing = api.request("/api/tasks?" + urlencode({"search": name, "page_size": 100}))
     matches = [task["id"] for task in existing["results"] if task["name"] == name]
@@ -151,13 +166,27 @@ def publish(api, task, manifest, review):
     if jobs.get("next") or not jobs["results"] or any(job["state"] != "completed" for job in jobs["results"]):
         raise ValueError("请先将该批次的每个 CVAT Job 标为 Completed")
     info = api.request(f"/api/tasks/{task}")
-    if info["name"] != f"微信整图 {manifest.parent.name}":
+    if info["name"] != task_name(manifest):
         raise ValueError("Task 名称与批次不匹配")
     output = review / "reviewed" / f"{manifest.parent.name}-t{task}"
     export(api, Namespace(
         task=task, job=None, command="export", output=output, manifest=manifest,
         keep_empty=1, group_frames=20, apply=False,
     ))
+
+
+def pending_batch(review, rounds, queue, hard_date=None):
+    if hard_date:
+        return stage_batch(review, rounds, f"wechat-frames-hard-{hard_date:%Y%m%d}", hard_date)
+    prefix = "wechat-frames-hard-chat-" if queue == "hard" else "wechat-frames-chat-"
+    for manifest in sorted(rounds.glob(f"{prefix}*/labeling-manifest.json")):
+        if not manifest.with_name("prelabels-imported.json").is_file():
+            rows = json.loads(manifest.read_text(encoding="utf-8"))["items"]
+            if any((row.get("source") == "trajectory_hard") != (queue == "hard") for row in rows):
+                raise ValueError(f"历史批次包含不同类型的样本，请单独核对 {manifest.parent.name}")
+            return manifest
+    batch = f"{prefix}{datetime.now(ZoneInfo(os.getenv('CAT_OBSERVER_TIMEZONE', 'UTC'))):%Y%m%d-%H%M%S-%f}"
+    return stage_batch(review, rounds, batch, queue=queue)
 
 
 def create_pending(review, rounds, classes, args):
@@ -167,22 +196,27 @@ def create_pending(review, rounds, classes, args):
     if not token:
         raise ValueError("CVAT 自动建任务凭据尚未配置")
     api = CVAT(args.url, args.user, token=token)
+    review.mkdir(parents=True, exist_ok=True)
+    rounds.mkdir(parents=True, exist_ok=True)
     with (review / ".create-cvat.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        pending = [path for path in sorted(rounds.glob("wechat-frames-chat-*/labeling-manifest.json"))
-                   if not path.with_name("prelabels-imported.json").is_file()]
-        if pending:
-            manifest = pending[0]
-        else:
-            batch = f"wechat-frames-chat-{datetime.now(ZoneInfo(os.getenv('CAT_OBSERVER_TIMEZONE', 'UTC'))):%Y%m%d-%H%M%S-%f}"
+        queues = ("frames", "hard") if args.queue == "both" else (args.queue,)
+        failed = False
+        for queue in queues:
+            label = "普通帧补充" if queue == "frames" else "离散点"
             try:
-                manifest = stage_batch(review, rounds, batch)
-            except ValueError as error:
-                if str(error) != "没有尚未分批的整图":
-                    raise
-                print(str(error))
-                return
-        create_prelabelled_task(api, manifest, classes, predict_batch(manifest, args.config))
+                manifest = pending_batch(review, rounds, queue, args.hard_date)
+                count = json.loads(manifest.read_text(encoding="utf-8"))["image_count"]
+                print(f"{label} · {count} 张 · {manifest.parent.name}", flush=True)
+                create_prelabelled_task(api, manifest, classes, predict_batch(manifest, args.config))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
+                if str(error) == "没有尚未分批的整图":
+                    print(f"{label} · 暂无待分批样本")
+                else:
+                    failed = True
+                    print(f"{label} · 处理失败 · {error}", flush=True)
+        if failed:
+            raise SystemExit(1)
 
 
 def main():
@@ -198,7 +232,14 @@ def main():
     parser.add_argument("--classes", type=Path, default=project / "config/detection-classes.json")
     parser.add_argument("--config", type=Path, default=project / "config/realtime.json")
     parser.add_argument("--token-file", type=Path, help="供 create-pending 读取的 CVAT 登录令牌文件")
+    parser.add_argument("--queue", choices=("frames", "hard", "both"), help="普通帧、离散点或分别创建两类任务")
+    parser.add_argument("--hard-date", type=date.fromisoformat, help="仅处理指定日期的离散点")
     args = parser.parse_args()
+    if (args.queue or args.hard_date) and args.operation != "create-pending":
+        parser.error("队列参数仅用于 create-pending")
+    if args.hard_date and args.queue not in (None, "hard"):
+        parser.error("--hard-date 仅适用于离散点")
+    args.queue = args.queue or ("hard" if args.hard_date else "frames")
     review, rounds, classes = args.review, args.rounds, args.classes
     if args.operation in {"create", "create-pending"}:
         review.mkdir(parents=True, exist_ok=True)

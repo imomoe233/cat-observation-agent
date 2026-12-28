@@ -13,10 +13,12 @@ Use cat_current_location for live questions and cat_timeline or cat_daily_summar
 4. 查看指定日期的小猫活动汇总
 5. 帧补充（Frame Supplement）
 6. 随机抽帧
-7. 实体补充（Entity Supplement）
+7. 实体补充（Entity Supplement）与身份纠正
 8. 查看摄像头巡检合图
-9. 将待补帧样本创建成带预标注的 CVAT Task
+9. 普通帧补充创建 CVAT Task
 10. 查看已生成的轨迹
+11. 离散点补充创建 CVAT Task
+12. 分别创建普通帧和离散点 CVAT Task
 
 `help`、`帮助`、`指令`显示上表。安装可选微信插件后，只有明确配置的私聊可以用菜单编号和巡检反馈编号。实时位置用 MCP 返回的 JSON。仅在用户明确要看图时执行巡检合图命令。
 
@@ -32,7 +34,7 @@ Use cat_current_location for live questions and cat_timeline or cat_daily_summar
 
 通过微信或 QQ 发送轨迹时，给 `submit`、`status`、`wait` 或 `fetch-ready` 加 `--mobile-only`，只发送返回的 `MEDIA:` 聊天版，每路一次。旧成片缺少聊天版时提供 NAS 文件位置。QQ 自动日报只发文字和保存路径。
 
-按 README 使用 NAS 的 `nas/trajectory_job.py submit`、`status` 和 `retry`。视频按摄像头分别生成，结果和索引按日期存放。先读取任务状态再回答。`queued` 或 `running` 仍在处理，`complete` 或 `partial` 才有可用成片，说明缺失范围。
+启用可选 LangGraph 工作流时，用 `PY nas/trajectory_flow.py submit` 提交并记录返回的 thread_id。重启后用 `PY nas/trajectory_flow.py resume <thread_id>` 取回状态和现有聊天版，或用 `recover` 扫描待恢复状态。保持相同的任务目录。恢复只核对已有任务，不主动推送。按 README 使用 NAS 的 `nas/trajectory_job.py submit`、`status` 和 `retry`。视频按摄像头分别生成，结果和索引按日期存放。先读取任务状态再回答。`queued` 或 `running` 仍在处理，`complete` 或 `partial` 才有可用成片，说明缺失范围。
 
 录像先采样后识别。默认每秒 3 帧，静止时 1 帧。模型在识别过程中定位猫和猫砂盆，猫中心进入检测框即在同一次扫描中增加到每秒 10 帧，并保留约 1 秒尾部。渲染只使用已写入小时 CSV 的观测位置。任一身份不确定的画面不进入成片，但同帧其余已知身份仍可参与进盆统计。
 
@@ -40,7 +42,9 @@ Use cat_current_location for live questions and cat_timeline or cat_daily_summar
 
 ## 补充训练样本
 
-帧补充保存整张原图，与随机抽帧结果进入同一个待复核目录。建 CVAT Task 时运行预标注，猫用矩形框和 `cat_id`，家具用多边形并只保留类别。身份低置信度时使用 `uncertain`。只有已 Completed 的帧补充标注才归档为训练包。实体补充保存用户确认的猫框裁剪，用于身份分类。低于 0.70 的巡检候选自动保留整图供复核，保存成功后不显示该图的反馈编号。
+帧补充保存整张原图，与随机抽帧结果进入同一个待复核目录。建 CVAT Task 时运行预标注，猫用矩形框和 `cat_id`，家具用多边形并只保留类别。身份低置信度时使用 `uncertain`。只有已 Completed 的帧补充标注才归档为训练包。实体补充保存用户确认的猫框裁剪，用于身份分类。低于 0.70 的巡检候选自动保留整图供复核，自动保存后隐藏整图编号，所有猫框仍显示编号，包括身份未知的猫。仅在授权私聊里由插件直接处理编号，24 小时有效。纯编号按模型身份保存，编号后加已配置的猫名或拼音可纠正身份。用空格分隔多个编号，例如 1001 1002 cat_a 1003。未知身份须指定猫名，遇到未知标签或格式错误提示正确格式。禁止猜测身份。
+
+拆分模式的全天索引完成后，定时执行 `PY nas/trajectory_hard_samples.py --daily`。根据小时 CSV 筛查前后均无连续轨迹的点，最多 12 组，每组保存前、中、后三张原图。离散点仅供人工复核。菜单 9 处理普通帧，11 处理离散点，12 或 9+11 分别建两个任务。按实际建批结果报告，空队列不建任务。
 
 ## 拆分训练与模型对比
 

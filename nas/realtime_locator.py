@@ -297,7 +297,7 @@ class FrameModels:
 class RealtimeCatLocator:
     def __init__(self, *, models: FrameModels, snapshot_base_url: str, streams: dict[str, str],
                  detection_confidence: float = .20, identity_confidence: float = .55,
-                 timeout_seconds: float = 8.0, timezone: str = "UTC", camera_rotations=None):
+                 timeout_seconds: float = 8.0, timezone: str = "UTC", camera_rotations=None, source_streams=None):
         self.inference_lock = Lock()
         self.models = models
         self.classifier_names = models.classifier_names
@@ -306,12 +306,13 @@ class RealtimeCatLocator:
         self.timezone = ZoneInfo(timezone)
         self.snapshot_base_url = snapshot_base_url.rstrip("/")
         self.streams = streams
+        self.source_streams = source_streams or {}
         self.detection_confidence = detection_confidence
         self.identity_confidence = identity_confidence
         self.timeout_seconds = timeout_seconds
 
     def _capture(self, stream: str) -> np.ndarray:
-        url = f"{self.snapshot_base_url}/api/frame.jpeg?src={quote(stream)}"
+        url = f"{self.snapshot_base_url}/api/frame.jpeg?src={quote(self.source_streams.get(stream, stream), safe='')}"
         last_error: Exception | None = None
         for attempt in range(2):
             try:

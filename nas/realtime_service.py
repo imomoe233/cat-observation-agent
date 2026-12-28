@@ -27,6 +27,7 @@ def main() -> int:
         detection_confidence=float(config.get("detection_confidence", 0.20)),
         identity_confidence=float(config.get("identity_confidence", 0.55)),
         timeout_seconds=float(config.get("timeout_seconds", 8.0)),
+        source_streams=config.get("source_streams"),
         timezone=config.get("timezone", "UTC"), camera_rotations=config.get("camera_rotations"),
     )
 

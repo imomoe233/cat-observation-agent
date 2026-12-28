@@ -250,6 +250,45 @@ PY nas/frame_review_round.py publish --batch wechat-frames-round-01 --task 1 --u
 
 如果部署的 CVAT Community 支持 Lambda 网关，可在本地 `config/realtime.json` 加入 `cvat_annotation` 对象，包含 `host`、`network`、`port` 和 `classes`，分别填写服务器的私有 Docker 网桥地址、网段、监听端口、与 CVAT 标签一致的注册表路径。启动实时服务后，从 CVAT 网络内验证 `GET /api/functions`，应列出自动标注和矩形框跟踪两个函数。将 CVAT server 和相关 worker 的 `CVAT_SERVERLESS=1`、`CVAT_NUCLIO_HOST`、`CVAT_NUCLIO_PORT`、`CVAT_NUCLIO_INVOKE_METHOD=dashboard` 配到该地址和端口。自动标注前选择当前模型和标签映射。已存在的 CVAT 函数要继续使用时，只为这个项目的独立 CVAT 部署调整 Lambda 地址。
 
+### 私聊批量确认与纠错
+
+在 [安装手册](INSTALL.md#机位映射与私聊反馈) 配好别名和微信插件后，所有猫框都有编号。低置信度自动保存整图时，仍可回复猫框编号。整图编号以 F 开头。
+
+| 私聊输入 | 结果 |
+| --- | --- |
+| 1001 1002 1003 | 逐个确认模型识别的身份，未知身份提示补名字 |
+| 1001 1002 小圆 1003 | 仅将 1002 指定为配置中的小圆，其余按模型身份保存 |
+| 1002 xiaoyuan | 用拼音纠正已保存的裁剪，导出时保留原预测和人工标签 |
+| F1001 | 将未叠加检测框的原图加入普通帧补充 |
+
+使用 `PY examples/smoke_feedback.py` 可用合成数据验证私聊反馈、机位映射和 CVAT 建批前的两类样本清单。编号有效期为 24 小时。重复确认同一身份不会产生新样本。名字紧跟对应编号，未知名称、编号冲突或错误格式会提示重新输入。
+
+### 离散点补样
+
+在 NAS 上使用拆分模型生成的小时索引。普通帧来自巡检与随机抽帧，离散点来自轨迹中前后均无连续记录的候选。脚本通过家具 CSV 核对实际推理时间轴，排除边界、长时间缺帧和部分遮挡情况。优先复核疑似身份切换和低置信度样本。每组从原录像取前、中、后三张，保留原始录像分组。离散点可能是真实运动，先复核再训练。
+
+```bash
+PY nas/trajectory_hard_samples.py --date 2026-01-01
+PY nas/trajectory_hard_samples.py --date 2026-01-01 --save
+PY nas/trajectory_hard_samples.py --daily
+PY nas/frame_review_round.py create-pending --queue both --token-file private/cvat.token
+```
+
+第一条只预览。手动保存与自动任务默认最多 12 组。将第三条加入 NAS 定时任务，每小时检查一次。首次从昨天开始，24 个小时索引齐全才处理，等待或失败时保留日期供重试。进度见 `private/frame-review/hard-daily.jsonl`。单独选择 `--queue frames` 或 `--queue hard`，也可用 `--hard-date YYYY-MM-DD` 指定离散点日期。微信帮助菜单 9、11、12 分别创建普通帧、离散点、两类独立任务。拆分训练只在训练集内额外采样中间帧，新增重复样本最多为原训练集的 10%。
+
+### 轨迹中断恢复
+
+Linux NAS 上可选安装 `PY -m pip install ".[workflow]"`。保留原 worker，在同一持久化目录运行以下命令。相同日期、时段、身份和渲染参数对应同一个任务编号。
+
+```bash
+PY nas/trajectory_flow.py submit 2026-01-01 --mobile-only
+PY nas/trajectory_flow.py resume <thread_id>
+PY nas/trajectory_flow.py recover
+PY nas/trajectory_job.py overview
+```
+
+提交后保留返回的 `thread_id`。调用中断或 Hermes 重启后，`resume` 从 `runs/trajectory/.workflows/` 读取检查点并核对任务结果，`recover` 扫描全部待恢复项。恢复过程不会主动发消息。确认 worker 仍在运行，检查 `runs/trajectory/logs/worker-current.json` 和按日记录的 JSONL。任务失败时先排查录像、权限与模型，再用原参数执行 `trajectory_job.py retry`。
+
 ## 常见问题
 
 | 现象 | 核对顺序 |

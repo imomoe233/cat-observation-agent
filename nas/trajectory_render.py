@@ -17,6 +17,8 @@ from openvino import Core
 from cat_colors import CALICO_ID, cat_color
 from realtime_locator import _classify
 from trajectory_job import DEFAULT_TRAIL
+from room_labels import draw_room
+from cat_observer.recordings import recording_paths
 
 WIDTH, HEIGHT = 576, 320
 SAMPLE_FPS, VIDEO_FPS = 3, 60
@@ -84,14 +86,14 @@ class TrailOverlay:
         panel[y, x] = np.rint(panel[y, x] * (1 - opacity) + color * opacity)
 
 
-def recordings(root, day):
+def recordings(root, day, aliases=None):
     sources = defaultdict(list)
     midnight = datetime.combine(day, datetime.min.time())
-    for path in root.glob(f"*/cam_*/{day:%Y%m%d}/*.mp4"):
+    for camera, path in recording_paths(root, f"{day:%Y%m%d}", aliases):
         match = re.fullmatch(r"(\d{14})-(\d+)\.mp4", path.name)
         if match:
             start = int((datetime.strptime(match[1], "%Y%m%d%H%M%S") - midnight).total_seconds())
-            sources[path.parent.parent.name].append((start, start + int(match[2]), path))
+            sources[camera].append((start, start + int(match[2]), path))
     return {name: sorted(items) for name, items in sorted(sources.items())}
 
 
@@ -183,7 +185,11 @@ def publish_video(ffmpeg, reference, target, kept_frames, *, mobile):
             portable = Path(temporary) / mobile_target.name
             compress_video(ffmpeg, reference, portable, round(bits_per_second * MOBILE_SIZE_RATIO), mobile=True)
             result.update(mobile_file=mobile_target.name, mobile_bytes=portable.stat().st_size)
+            if os.name == "posix":
+                portable.chmod(0o660)
             portable.replace(mobile_target)
+        if os.name == "posix":
+            archive.chmod(0o660)
         archive.replace(target)
     return result
 
@@ -211,7 +217,7 @@ def classified_cats(image, classifier, cats, *, classify=None):
 
 
 def render_camera(day, camera, observations, job, ffmpeg, report, left, right, trail=None, timeline_fps=SAMPLE_FPS,
-                  *, mobile=True):
+                  *, mobile=True, room=None, font_path=None):
     counts, sightings = Counter(), Counter()
     target = job / f"{camera}.mp4"
     partial = target.with_suffix(".part.mp4")
@@ -247,7 +253,8 @@ def render_camera(day, camera, observations, job, ffmpeg, report, left, right, t
                 cv2.rectangle(panel, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
                 cv2.putText(panel, slug, text_at, 0, .9, outline, 5, cv2.LINE_AA)
                 cv2.putText(panel, slug, text_at, 0, .9, color, 2, cv2.LINE_AA)
-            cv2.putText(canvas, f"{camera}  {day}  {clock(slot, timeline_fps)}", (16, 40), 0, .95,
+            left_x = draw_room(canvas, room or camera, TITLE_HEIGHT, font_path, camera)
+            cv2.putText(canvas, f"{day}  {clock(slot, timeline_fps)}", (left_x, 40), 0, .95,
                         (245, 245, 245), 2, cv2.LINE_AA)
             if encoder is None:
                 encoder = start_encoder(ffmpeg, partial)

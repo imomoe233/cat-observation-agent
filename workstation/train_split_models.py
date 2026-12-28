@@ -41,6 +41,43 @@ def save_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def link_or_copy(source, target):
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def emphasize_hard_points(root, dataset):
+    """按已复核的来源识别中心帧，仅在训练侧增加一次曝光，最多增加原训练量的 10%。"""
+    identity_task = root.name == "cat-identity"
+    if identity_task:
+        manifest = root / "identity-manifest.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        records = {root / row["crop"]: row for row in data["records"] if row["split"] == "train"}
+        training = sorted(records)
+    else:
+        training = sorted((root / "images/train").glob("*"))
+    hard = [p for p in training if re.search(r"__hard-\d{8}-cam_[A-Za-z0-9_-]+-\d+-2-point__", p.name)]
+    limit = min(len(hard), len(training) // 10)
+    for source in hard[:limit]:
+        target = source.with_name("repeat__" + source.name)
+        link_or_copy(source, target)
+        if identity_task:
+            row = records[source]
+            data["records"].append({**row, "crop": target.relative_to(root).as_posix(), "repeat": True})
+            dataset["labels"]["train"][row["identity"]] += 1
+        else:
+            label = root / "labels/train" / source.with_suffix(".txt").name
+            link_or_copy(label, label.with_name("repeat__" + label.name))
+            dataset["images"]["train"] += 1
+            dataset["labels"]["train"]["cat"] += len(label.read_text(encoding="utf-8").splitlines())
+    dataset["hard_points"] = {"train": len(hard), "repeated": limit}
+    if identity_task and limit:
+        data["counts"] = dataset["labels"]
+        save_json(manifest, data)
+
+
 def validation_groups(items, furniture):
     groups = defaultdict(Counter)
     names = [*IDENTITY_SLUGS.values(), *furniture, "frames"]
@@ -165,6 +202,8 @@ def prepare(run, data_root, args):
     result["datasets"]["cat-identity"] = {
         "labels": build_dataset(groups, holdout, identity_root, list(dict.fromkeys(confirmed))),
     }
+    for name in ("cat-detect", "cat-identity"):
+        emphasize_hard_points(data_root / name, result["datasets"][name])
     save_json(run / "dataset-summary.json", result)
     print("DATASETS", json.dumps(result["datasets"], ensure_ascii=False), flush=True)
 

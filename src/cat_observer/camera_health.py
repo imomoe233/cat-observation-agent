@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 import json
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -20,9 +21,27 @@ def load_config(path):
         return None
     if set(ids) != set(config["streams"]) or len(set(ids.values())) != len(ids):
         raise ValueError("每个实时流必须对应一个独立的录像目录")
-    if any(not name.startswith("cam_") or Path(name).name != name for name in ids.values()):
+    if any(not re.fullmatch(r"cam_[a-zA-Z0-9_-]+", name) for name in ids.values()):
         raise ValueError("录像编号须为 cam_ 开头的目录名")
+    aliases = config.get("recording_aliases", {})
+    if any(not re.fullmatch(r"(?:dev_[a-zA-Z0-9_-]+/)?cam_[a-zA-Z0-9_-]+|dev_[a-zA-Z0-9_-]+", name)
+           or name in ids.values() or target not in ids.values()
+           for name, target in aliases.items()):
+        raise ValueError("录像别名必须指向已配置的机位")
+    sources = config.get("source_streams", {})
+    if not set(sources) <= set(ids) or len(set(sources.get(s, s) for s in ids)) != len(ids):
+        raise ValueError("流名称与机位配置不匹配")
     return config
+
+
+def room_names(config):
+    config = config or {}
+    names = dict(config.get("streams", {}))
+    for stream, camera in config.get("recording_ids", {}).items():
+        names[camera] = names[stream]
+    for alias, camera in config.get("recording_aliases", {}).items():
+        names[alias] = names[camera]
+    return names
 
 
 def capture(url, timeout):
@@ -51,7 +70,7 @@ def camera_status(config):
     streams = config["streams"]
     base = (config.get("rtsp_base_url") or "rtsp://127.0.0.1:8554").rstrip("/")
     with ThreadPoolExecutor(max_workers=min(8, len(streams))) as pool:
-        checks = list(pool.map(probe, (f"{base}/{quote(name, safe='')}" for name in streams)))
+        checks = list(pool.map(probe, (f"{base}/{quote(config.get('source_streams', {}).get(name, name), safe='')}" for name in streams)))
     rows = [{"stream": stream, "room": streams[stream], "recording": config["recording_ids"][stream],
              "status": status, "reason": reason} for stream, (status, reason) in zip(streams, checks)]
     return {"checked_at": datetime.now(TZ).isoformat(timespec="seconds"), "cameras": rows,
@@ -63,7 +82,7 @@ def recording_status(config, day, *, recordings=None, review=None):
     if target.isoformat() != day:
         raise ValueError("日期格式为 YYYY-MM-DD")
     if recordings is not None:
-        data = recording_summary(recordings.resolve(strict=True), target)
+        data = recording_summary(recordings.resolve(strict=True), target, config.get("recording_aliases"))
     elif review is not None:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(15)

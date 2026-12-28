@@ -15,17 +15,19 @@ def run(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def discover(root, date, files, include, exclude, limit):
-    paths = [root / name for name in files] if files else sorted(root.glob(f"*/cam_*/{date}/*.mp4"))
+def discover(root, date, files, include, exclude, limit, aliases=None):
+    from cat_observer.recordings import recording_paths
+
+    available = {path.resolve(): camera for camera, path in recording_paths(root, date, aliases)}
+    paths = [root / name for name in files] if files else sorted(available)
     groups = defaultdict(list)
     for path in paths:
         resolved = path.resolve(strict=True)
         if not resolved.is_file() or resolved.suffix.lower() != ".mp4" or not resolved.is_relative_to(root):
             raise ValueError(f"录像必须位于指定录像根目录下：{path}")
-        parts = resolved.relative_to(root).parts
-        if len(parts) != 4 or not re.fullmatch(r"cam_[A-Za-z0-9]+", parts[1]):
+        camera = available.get(resolved)
+        if not camera or not re.fullmatch(r"cam_[A-Za-z0-9_-]+", camera):
             raise ValueError(f"录像路径需要包含可识别的摄像头和日期：{path}")
-        camera = parts[1]
         if camera not in exclude and (not include or camera in include):
             groups[camera].append(resolved)
     if not groups:
@@ -35,7 +37,7 @@ def discover(root, date, files, include, exclude, limit):
     order = sorted(groups)
     result = {}
     for i, camera in enumerate(order):
-        clips = sorted(set(groups[camera]))
+        clips = sorted(set(groups[camera]), key=lambda path: (path.name, path))
         take = min(len(clips), limit // len(order) + (i < limit % len(order))) if limit else len(clips)
         if take < len(clips):
             clips = [clips[round(j * (len(clips) - 1) / (take - 1))] for j in range(take)] if take > 1 else [clips[len(clips) // 2]]
@@ -119,7 +121,16 @@ def main():
     parser.add_argument("--max-videos", type=int, help="从全部摄像头均匀选取的片段总数上限，默认全部")
     parser.add_argument("--recordings-root", type=Path, default=Path("private/recordings"), help="只读原始录像根目录")
     parser.add_argument("--nas-root", type=Path, default=Path("private"), help="NAS 项目和 CVAT 数据所在根目录")
+    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config/realtime.json")
     args = parser.parse_args()
+    from cat_observer.camera_health import load_config
+    config = load_config(args.config) or {}
+    aliases = config.get("recording_aliases", {})
+    names = dict(aliases)
+    for stream, camera in config.get("recording_ids", {}).items():
+        names[config["streams"][stream]] = camera
+    args.include = [names.get(item, item) for item in args.include]
+    args.exclude = [names.get(item, item) for item in args.exclude]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.round_id):
         parser.error("轮次名只能使用字母、数字、点、横线和下划线")
     if args.date and not re.fullmatch(r"[0-9]{8}", args.date):
@@ -141,7 +152,7 @@ def main():
         sources = {cam: [merged_dir / f"{cam}.mp4"] for cam in provenance
                    if cam not in args.exclude and (not args.include or cam in args.include)}
     else:
-        sources = discover(args.recordings_root.resolve(), args.date, args.video, args.include, args.exclude, args.max_videos)
+        sources = discover(args.recordings_root.resolve(), args.date, args.video, args.include, args.exclude, args.max_videos, aliases)
     if not sources:
         raise ValueError("没有符合条件的摄像头")
     if args.mode in ("merge", "both"):

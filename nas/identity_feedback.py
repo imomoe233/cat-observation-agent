@@ -14,6 +14,7 @@ import unicodedata
 from zipfile import ZipFile
 
 
+FORMAT_HINT = "用空格分隔编号，名字紧跟对应编号，例如 1001 1002 cat_a 1003。"
 NUMBER_OFFSET = 1000
 CONFIRM_WINDOW = 24 * 3600
 
@@ -34,6 +35,50 @@ def frame_confirmation_number(text):
     return int(match[1]) if match else None
 
 
+def configured_names(config):
+    """配置中的分类 ID 为唯一落盘名，别名只用于输入。"""
+    names = {key: key for key in config["classifier_names"]}
+    aliases = dict(config.get("identity_aliases", {}))
+    for alias, key in aliases.copy().items():
+        if re.search(r"[\u4e00-\u9fff]", alias):
+            try:
+                from pypinyin import lazy_pinyin
+            except ImportError as error:
+                raise RuntimeError("请安装项目的 feedback 依赖以启用中文别名") from error
+            aliases.setdefault("".join(lazy_pinyin(alias)), key)
+    for alias, key in aliases.items():
+        alias = unicodedata.normalize("NFKC", alias).strip().casefold()
+        if key not in names or not alias or len(alias.split()) != 1 or alias.isdigit() or names.get(alias, key) != key:
+            raise ValueError("身份别名冲突或分类 ID 无效")
+        names[alias] = key
+    return names
+
+
+def identity_reply(text, names):
+    text = unicodedata.normalize("NFKC", text).strip()
+    numbers = confirmation_numbers(text)
+    if numbers:
+        return dict.fromkeys(numbers)
+    if not re.match(r"^[1-9][0-9]{3,11} ", text):
+        if re.match(r"^#?[0-9]{4,}(?![-/年])", text) or re.fullmatch(r"\S+\s*#?[0-9]{4,}", text):
+            raise ValueError(FORMAT_HINT)
+        return None
+    requests, current = {}, None
+    for token in text.split(" "):
+        if re.fullmatch(r"[1-9][0-9]{3,11}", token):
+            current = int(token)
+            requests.setdefault(current, None)
+            continue
+        name = names.get(token.casefold())
+        if current is None or not name or requests[current] not in (None, name):
+            raise ValueError(f"标签未知、格式错误或编号冲突。{FORMAT_HINT}")
+        requests[current] = name
+        current = None
+    if len(requests) > 20:
+        raise ValueError("一次最多处理 20 个编号。")
+    return requests
+
+
 @dataclass(frozen=True)
 class Confirmation:
     number: int
@@ -43,8 +88,8 @@ class Confirmation:
 
 class FeedbackStore:
     def __init__(self, root, identities=()):
-        self.identities = {name: name for name in identities}
-        if any(not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) for name in self.identities):
+        self.identities = dict(identities) if isinstance(identities, dict) else {name: name for name in identities}
+        if any(not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) for name in self.identities.values()):
             raise ValueError("Invalid identity id")
         self.root = Path(root)
 
@@ -78,7 +123,7 @@ class FeedbackStore:
             numbers = []
             for item in detections:
                 box = [int(value) for value in item["xyxy"]]
-                identity = item["identity"] if item["identity"] in self.identities else None
+                identity = self.identities.get(item["identity"])
                 number = db.execute(
                     "INSERT INTO detections(frame_id,identity,id_conf,det_conf,box) VALUES (?,?,?,?,?)",
                     (frame, identity, item["id_conf"], item["det_conf"], json.dumps(box)),
@@ -118,11 +163,22 @@ class FeedbackStore:
         with self._open() as db:
             db.execute("UPDATE frames SET jpeg=NULL WHERE expires_at <= ? AND jpeg IS NOT NULL", (time.time(),))
 
-    def confirm(self, numbers):
+    def confirm(self, numbers, identity=None):
+        if identity is not None and len(numbers) != 1:
+            raise ValueError(FORMAT_HINT)
+        return self.confirm_batch(dict.fromkeys(numbers, identity))
+
+    def confirm_batch(self, requests):
+        """同一条消息中每个编号独立取模型身份或人工指定身份。"""
+        resolved = {}
+        for number, name in requests.items():
+            resolved[number] = self.identities.get(name) if name is not None else None
+            if name is not None and resolved[number] is None:
+                raise ValueError(FORMAT_HINT)
         with self._open() as db:
             db.execute("BEGIN IMMEDIATE")
             results = []
-            for number in numbers:
+            for number, identity in resolved.items():
                 item = db.execute(
                     """SELECT d.*, f.jpeg, f.expires_at FROM detections d
                        JOIN frames f ON f.id=d.frame_id WHERE d.id=?""",
@@ -130,17 +186,30 @@ class FeedbackStore:
                 ).fetchone()
                 if item is None:
                     result = Confirmation(number, "missing")
-                elif item["crop"]:
-                    result = Confirmation(number, "duplicate", item["identity"])
+                elif item["crop"] and (identity is None or identity == Path(item["crop"]).parent.name):
+                    result = Confirmation(number, "duplicate", Path(item["crop"]).parent.name)
                 elif item["expires_at"] <= time.time() or item["jpeg"] is None:
                     result = Confirmation(number, "expired")
-                elif item["identity"] is None:
+                elif identity is None and not item["identity"]:
                     result = Confirmation(number, "unknown")
                 else:
-                    relative = Path("confirmed") / self.identities[item["identity"]] / f"identity__wechat__{number}.jpg"
-                    if self._crop(item, self.root / relative):
+                    name = identity or item["identity"]
+                    relative = Path("confirmed") / name / f"identity__wechat__{number}.jpg"
+                    target = self.root / relative
+                    if item["crop"]:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        previous = self.root / item["crop"]
                         db.execute("UPDATE detections SET crop=? WHERE id=?", (relative.as_posix(), item["id"]))
-                        result = Confirmation(number, "saved", item["identity"])
+                        previous.replace(target)
+                        try:
+                            db.commit()
+                        except sqlite3.Error:
+                            target.replace(previous)
+                            raise
+                        result = Confirmation(number, "corrected", name)
+                    elif self._crop(item, target):
+                        db.execute("UPDATE detections SET crop=? WHERE id=?", (relative.as_posix(), item["id"]))
+                        result = Confirmation(number, "saved", name)
                     else:
                         result = Confirmation(number, "too_small")
                 results.append(result)
@@ -164,20 +233,20 @@ class FeedbackStore:
             return True
 
     def export(self, output):
-        with self._open() as db:
+        with self._open() as db, ZipFile(output, "w") as archive:
+            db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 """SELECT d.id, d.identity, d.crop, d.id_conf, d.det_conf,
                           f.camera, f.captured_at, f.video_id FROM detections d
                    JOIN frames f ON f.id=d.frame_id WHERE d.crop IS NOT NULL ORDER BY d.id"""
             ).fetchall()
-        with ZipFile(output, "w") as archive:
             manifest = []
             for row in rows:
                 at = datetime.fromisoformat(row["captured_at"])
                 number = row["id"] + NUMBER_OFFSET
                 archive.write(self.root / row["crop"], row["crop"])
                 manifest.append({
-                    "image": row["crop"], "identity": row["identity"], "video_id": row["video_id"],
+                    "image": row["crop"], "identity": Path(row["crop"]).parent.name, "model_identity": row["identity"], "video_id": row["video_id"],
                     "sample_source": f"wechat-{row['camera']}-{at:%Y%m%d}-{number}",
                     "camera": row["camera"], "captured_at": row["captured_at"], "number": number,
                     "id_confidence": row["id_conf"], "det_confidence": row["det_conf"],

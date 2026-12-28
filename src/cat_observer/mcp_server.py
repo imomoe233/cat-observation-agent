@@ -85,10 +85,17 @@ def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bo
                                                            recordings=recordings_dir, review=review_dir)
         return result
 
+    def add_rooms(rows):
+        rooms = camera_health.room_names(config)
+        for row in rows:
+            if row.get("camera_id") in rooms:
+                row["room"] = rooms[row["camera_id"]]
+
     @server.tool()
     def cat_latest_locations(limit: int = 10) -> dict[str, Any]:
         """查询最近检测到的猫轨迹位置；身份不确定时只返回临时track_id。"""
         result = call_tool(history_dir, "cat_latest_locations", {"limit": limit})
+        add_rooms(result["locations"])
         for location in result["locations"]:
             location.pop("image_path", None)
         return result
@@ -96,16 +103,21 @@ def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bo
     @server.tool()
     def cat_timeline(date: str, track_id: str | None = None, limit: int = 200) -> dict[str, Any]:
         """查询某天某个临时轨迹在摄像头区域中的时间线。"""
-        return call_tool(
+        result = call_tool(
             history_dir,
             "cat_timeline",
             {"date": date, "track_id": track_id, "limit": limit},
         )
 
+        add_rooms(result["events"])
+        return result
+
     @server.tool()
     def cat_daily_summary(date: str) -> dict[str, Any]:
         """查询某天的小猫检测、轨迹、摄像头和区域汇总。"""
         result = call_tool(history_dir, "cat_daily_summary", {"date": date})
+        add_rooms(result.get("cameras", []))
+        add_rooms(result.get("latest_observations", []))
         for observation in result.get("latest_observations", []):
             observation.pop("image_path", None)
         return result

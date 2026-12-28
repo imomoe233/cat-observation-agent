@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import time
 from zoneinfo import ZoneInfo
 
-from cat_observer.camera_health import diagnose, load_config
+from cat_observer.camera_health import diagnose, load_config, room_names
 
 PROJECT = Path(__file__).resolve().parents[1]
 JOB_ROOT = PROJECT / "runs/trajectory"
@@ -96,7 +96,10 @@ def publish_directory(target, request=None):
         staged = Path(temporary)
         staged.chmod(0o2770)
         if request is not None:
-            (staged / "request.json").write_text(json.dumps(request), encoding="utf-8")
+            request_file = staged / "request.json"
+            request_file.write_text(json.dumps(request), encoding="utf-8")
+            if os.name == "posix":
+                request_file.chmod(0o660)
         try:
             staged.rename(target)
         except OSError:
@@ -192,7 +195,9 @@ def fetch_ready_trajectory(jobs, day, *, mobile_only=False, config=None, review=
     products = [{"directory": job.relative_to(jobs).as_posix(), "status": state["status"],
                  "files": [path.name for path in files], "cameras": state.get("completed", {})}
                 for _, job, state, files in ready]
+    names = room_names(config)
     for product in products:
+        product["rooms"] = {k: names.get(k, k) for k in product["cameras"]}
         diagnostics = video_diagnostics(config, day.isoformat(), product["cameras"], review)
         if diagnostics:
             product.update(status="partial", diagnostics=diagnostics)
@@ -220,6 +225,8 @@ def write_state(job, **data):
     state = job / f".state-{os.getpid()}"
     payload = {"date": job_date(job).isoformat(), "updated_at": datetime.now(ZONE).isoformat(), **data}
     state.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        state.chmod(0o660)
     state.replace(job / "state.json")
 
 
@@ -229,6 +236,11 @@ def video_diagnostics(config, day, completed, review):
 
 
 def output(job, state, *, mobile_only=False, config=None, review=None):
+    names = room_names(config)
+    if state.get("camera") in names:
+        state = dict(state, room=names[state["camera"]])
+    if state.get("completed"):
+        state = dict(state, rooms={k: names.get(k, k) for k in state["completed"]})
     if state["status"] in {"complete", "partial", "no_video", "no_recordings"}:
         diagnostics = video_diagnostics(config, state["date"], state.get("completed", {}), review)
         if diagnostics:
@@ -248,13 +260,30 @@ def require_recordings(recordings):
         raise RuntimeError(f"录像目录不存在或不可读取：{recordings}")
 
 
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def event(jobs, component, action, **fields):
+    now = datetime.now(ZONE)
+    folder = jobs / "logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    row = {"at": now.isoformat(timespec="seconds"), "event": action, **fields}
+    with (folder / f"{now:%Y-%m-%d}.{component}.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(row, ensure_ascii=False) + "\n")
+    if component == "worker":
+        tmp = folder / ".worker-current.tmp"
+        tmp.write_text(json.dumps({**row, "phase": action}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(folder / "worker-current.json")
+
+
 def worker(jobs, recordings, config_path, ffmpeg):
     from realtime_locator import FrameModels, configured_model, split_enabled
     from trajectory_index import HOUR, hour_folder, hours, render_cached, write_hour
     from trajectory_litter import write_daily_visits
     from trajectory_render import load_models, model_loader
     config_path = config_path.resolve(strict=True)
-    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config = load_config(config_path) or json.loads(config_path.read_text(encoding="utf-8"))
     expected = set(config.get("recording_ids", {}).values())
     identity_names = tuple(config["classifier_names"])
     detector_names = tuple(config["detector_names"])
@@ -296,17 +325,24 @@ def worker(jobs, recordings, config_path, ffmpeg):
                 previous_versions = current_versions
             return models
 
+        interval = f"{day}T{hour:02}:00"
+        event(jobs, "worker", "indexing", interval=interval)
+        def record_progress(**info):
+            event(jobs, "worker", "indexing", interval=interval, **info)
+            progress(**info)
         try:
             write_hour(index, day, hour, recordings, ffmpeg, current_models,
-                       lambda: current_versions, progress, detector_names, config=config)
+                       lambda: current_versions, record_progress, detector_names, config=config)
             if expected:
                 receipt = json.loads((hour_folder(index, day, hour) / "ready.json").read_text(encoding="utf-8"))
                 observed = {cam for cam, row in receipt["cameras"].items() if row.get("sampled_frames")}
                 if expected - observed:
                     print(f"{day} {hour:02}:00 录像缺路 {sorted(expected - observed)}", flush=True)
+            event(jobs, "worker", "index_completed", interval=interval)
             delays.pop(key, None)
             return True
         except Exception as error:
+            event(jobs, "worker", "index_retry", interval=interval, error=str(error))
             delays[key] = time.monotonic() + 180
             progress(index_error=str(error))
             print(f"{day} {hour:02}:00: {error}", flush=True)
@@ -326,6 +362,7 @@ def worker(jobs, recordings, config_path, ffmpeg):
         staged.replace(cursor)
         return True
 
+    last_idle = 0
     while True:
         did_work = schedule()
         next_day = date.fromisoformat(daily.read_text())
@@ -353,6 +390,7 @@ def worker(jobs, recordings, config_path, ffmpeg):
             progress = dict(date=req["date"], request=req, source="recordings-hourly",
                             completed=previous_state.get("completed", {}) if current else {})
             def report(**fields):
+                event(jobs, "worker", "rendering", job=job.name, **fields)
                 progress.update(fields)
                 write_state(job, status="running", **progress)
             required = list(hours(req["start"], req["end"]))
@@ -374,7 +412,7 @@ def worker(jobs, recordings, config_path, ffmpeg):
                     write_daily_visits(index, day, identity_names)
                 complete = render_cached(index, day, recordings, job, ffmpeg, req,
                                          progress["completed"], report, lambda: None,
-                                         camera_rotations=config.get("camera_rotations"))
+                                         camera_rotations=config.get("camera_rotations"), config=config)
                 files = sum(bool(item["file"]) for item in complete.values())
                 incomplete = bool(expected - complete.keys()) or any(item["missing_selected_frames"] or item["index_decode_failed_clips"]
                                  for item in complete.values())
@@ -383,16 +421,21 @@ def worker(jobs, recordings, config_path, ffmpeg):
                 progress["completed"] = complete
                 progress["phase"] = "finished"
                 write_state(job, status=state, sample_fps=3, video_fps=60, **progress)
+                event(jobs, "worker", "render_finished", job=job.name, status=state)
             except Exception as error:
                 write_state(job, status="failed", error=str(error), **progress)
+                event(jobs, "worker", "render_failed", job=job.name, error=str(error))
                 print(f"{job.relative_to(jobs)}: {type(error).__name__}: {error}", flush=True)
             did_work = True
             break
         if not did_work:
+            if time.monotonic() - last_idle >= 30:
+                event(jobs, "worker", "idle", next_hour=cursor.read_text().strip())
+                last_idle = time.monotonic()
             time.sleep(3)
 
 
-def main():
+def main(workflow=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=Path, default=JOB_ROOT)
     parser.add_argument("--config", type=Path, default=CONFIG)
@@ -411,6 +454,7 @@ def main():
                            help="画上轨迹后等待淡化的成片播放秒数，随后渐变 1 秒")
         child.add_argument("--trail-jump-distance", type=trail_value(positive=True),
                            default=DEFAULT_TRAIL["jump_distance"], help="断开过远连线的像素距离（576×320）")
+    commands.add_parser("overview")
     catalog = commands.add_parser("list-ready")
     catalog.add_argument("--before", type=date.fromisoformat)
     fetch = commands.add_parser("fetch-ready")
@@ -422,6 +466,16 @@ def main():
     args = parser.parse_args()
     if args.command == "worker":
         worker(args.jobs.resolve(), args.recordings.resolve(), args.config, args.ffmpeg)
+        return
+    if args.command == "overview":
+        worker_state = read_json(args.jobs / "logs/worker-current.json")
+        if worker_state and worker_state.get("camera"):
+            worker_state["room"] = room_names(load_config(args.config)).get(worker_state["camera"])
+        counts = {}
+        for path in video_jobs(args.jobs):
+            state = status(path)["status"]
+            counts[state] = counts.get(state, 0) + 1
+        print(json.dumps({"worker": worker_state, "jobs": counts}, ensure_ascii=False))
         return
     if args.command == "list-ready":
         print(json.dumps(ready_date_page(args.jobs, datetime.now(ZONE).date(), args.before), ensure_ascii=False))
@@ -435,7 +489,7 @@ def main():
     if args.start >= args.end:
         parser.error("开始时间须早于结束时间")
     if args.label:
-        config = json.loads(args.config.read_text(encoding="utf-8"))
+        config = config or json.loads(args.config.read_text(encoding="utf-8"))
         if not set(args.label) <= set(config["classifier_names"]) or any(
             not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", label) for label in args.label
         ):
@@ -444,6 +498,8 @@ def main():
            "labels": sorted(set(args.label)),
            "trail": {"transparency": args.trail_transparency, "fade_after": args.trail_fade_after,
                      "jump_distance": args.trail_jump_distance}}
+    if workflow and args.command in {"submit", "wait", "status"}:
+        return workflow(args.jobs, req, args.command, args.mobile_only, config, args.review_dir)
     job = publish(args.jobs, req) if args.command == "submit" else request_path(args.jobs, req)
     if args.command == "retry":
         previous = status(job)

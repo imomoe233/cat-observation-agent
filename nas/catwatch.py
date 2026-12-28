@@ -16,8 +16,9 @@ import cv2
 import numpy as np
 
 from cat_colors import CALICO_ID, cat_color, text_on_color
-from identity_feedback import FeedbackStore, CONFIRM_WINDOW
+from identity_feedback import FeedbackStore, CONFIRM_WINDOW, configured_names
 import realtime_locator as locator
+from room_labels import draw_room
 from cat_observer.camera_health import capture, diagnose, load_config
 
 FRAME_SUPPLEMENT_THRESHOLD = 0.70
@@ -47,7 +48,7 @@ def draw(frame, box, label, color, *, outline=False):
     cv2.putText(frame, label, (x + 2, y), font, .6, text_on_color(color), 2, cv2.LINE_AA)
 
 
-def compose_preview(previews):
+def compose_preview(previews, font_path=None):
     """Place every camera in one image so delivery needs only one attachment."""
     width = min(1280, max(frame.shape[1] for _, frame in previews))
     panels = []
@@ -55,8 +56,7 @@ def compose_preview(previews):
         height = max(1, round(frame.shape[0] * width / frame.shape[1]))
         image = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
         panel = cv2.copyMakeBorder(image, 32, 0, 0, 0, cv2.BORDER_CONSTANT, value=(22, 22, 22))
-        cv2.putText(panel, camera, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, .6,
-                    (255, 255, 255), 2, cv2.LINE_AA)
+        draw_room(panel, camera, 32, font_path)
         panels.append(panel)
     return cv2.vconcat(panels)
 
@@ -65,14 +65,14 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
     config = locator.load_config(config_path)
     models = locator.FrameModels(config_path, config)
     rtsp = (config.get("rtsp_base_url") or "rtsp://127.0.0.1:8554").rstrip("/")
-    streams = {name: f"{rtsp}/{quote(name, safe='')}" for name in config["streams"]}
+    streams = {name: f"{rtsp}/{quote(config.get('source_streams', {}).get(name, name), safe='')}" for name in config["streams"]}
     preview_dir = (private / "previews").resolve()
     if show_empty_frames is None:
         show_empty_frames = config.get("show_empty_frames", False)
 
     identity_min = float(config.get("identity_confidence", .55))
     detection_min = float(config.get("detection_confidence", .20))
-    store = FeedbackStore(private / "identity-feedback", models.classifier_names)
+    store = FeedbackStore(private / "identity-feedback", configured_names(config))
     if not dry_run:
         store.prune()
         preview_dir.mkdir(parents=True, exist_ok=True)
@@ -141,7 +141,7 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
                 weak = "（疑似）" if det < .4 else ""
                 slug = name
                 color = cat_color(slug, preview_time) if slug else ((90, 90, 90) if weak else (170, 90, 25))
-                prefix = "" if saved else f"#{number} "
+                prefix = f"#{number} "
                 draw(frame, candidate["xyxy"], f"{prefix}{slug or 'unknown'} ID {score:.2f} DET {det:.2f}",
                      color, outline=slug is not None and slug == CALICO_ID)
                 location = relation["phrase"] if relation else ""
@@ -157,8 +157,8 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
                 status = f"未检出猫 · {status}"
             if needs_review and not saved:
                 status += " · 自动保存失败，可回复整图编号补存"
-            report.extend([f"📷 {label} ({camera}) · {status}", *lines])
-            previews.append((camera, frame))
+            report.extend([f"📷 {label} · {status}", *lines])
+            previews.append((label, frame))
     diagnostics = diagnose(load_config(config_path), captured, datetime.now(ZONE).date().isoformat(),
                            review=private / "frame-review")
     if dry_run:
@@ -167,14 +167,16 @@ def run(config_path, private, *, dry_run=False, show_empty_frames=None):
     if report or failed or diagnostics:
         now = datetime.now(ZONE)
         header = [f"🐱 小猫巡检 · {now:%H:%M}"]
+        if detected:
+            header.append("回复编号确认身份，或在编号后加猫名纠正。多个编号用空格分隔，24 小时有效。")
         if manual_numbers_shown:
-            header.append("有编号的图片可回复数字确认猫咪身份，或回复 F 开头的整图编号留作 CVAT 补框。编号 24 小时内有效。")
+            header.append("回复 F 开头的整图编号留作 CVAT 补框。")
         if failed:
             report.append("取帧失败：" + "、".join(failed))
         report.extend(diagnostics)
         if previews:
             target = preview_dir / f"wechat-boxed-batch-{now:%Y%m%d%H%M%S%f}.jpg"
-            if not cv2.imwrite(str(target), compose_preview(previews)):
+            if not cv2.imwrite(str(target), compose_preview(previews, config.get("font_path"))):
                 raise OSError("无法保存巡检合图")
             report.append(f"MEDIA:{target}")
         print("\n".join(header + report))

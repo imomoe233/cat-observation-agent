@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from trajectory_job import CONFIG, JOB_ROOT, PROJECT, default_request, job_date, request_path, video_diagnostics
-from cat_observer.camera_health import load_config
+from cat_observer.camera_health import load_config, room_names
 from trajectory_litter import LONG_STAY_SECONDS, REPORT_NAME, REPORT_VERSION
 
 
@@ -64,15 +64,16 @@ def pending(jobs, since, display_root=None, *, config=None, review=None, receipt
             visits = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None
             diagnostics = video_diagnostics(config, day.isoformat(), state["completed"], review)
             status = "partial" if diagnostics else state["status"]
-            message = reminder(day, (display_root or jobs) / job.relative_to(jobs), videos, status, visits)
+            message = reminder(day, (display_root or jobs) / job.relative_to(jobs), videos, status, visits, config)
             yield day.isoformat(), "\n".join([message, *diagnostics])
 
 
-def reminder(day, job, videos, status, visits):
+def reminder(day, job, videos, status, visits, config=None):
+    rooms = room_names(config)
     outcome = "已生成" if status == "complete" else "部分生成"
     lines = [f"{day} 小猫全天轨迹{outcome}（{len(videos)} 路）",
              f"NAS 保存位置\n{job.as_posix()}/",
-             "文件\n" + "\n".join(path.name for path in videos)]
+             "文件\n" + "\n".join(f"{rooms[path.stem]} · {path.name}" if path.stem in rooms else path.name for path in videos)]
     if visits and visits.get("schema_version") != REPORT_VERSION:
         lines.append("请用小时索引重新生成新版猫砂盆统计。")
     elif not visits or not visits["covered_hours"]:

@@ -37,6 +37,31 @@
 2. 更新客户端的 MCP 条目。移除演示参数 `--demo`，填入 `--realtime-url` 和真实的 `--history-dir`。地址与路径以 **运行 MCP 子进程的环境** 为准。只做实时查询时可以给历史目录留一个空的本地路径。
 3. 有录像时按 README 启动 NAS worker，并用几分钟的短窗口验证采样、CSV、成片。设备、权重和命令故障优先按 [README 的常见问题](README.md#常见问题)排查。
 
+## 机位映射与私聊反馈
+
+把以下示例字段合并到自己的 `config/realtime.json`。用真实的配置替换示例值，保留模型类别与模型元数据中一致的顺序。机位、身份、路径和私聊信息只保存在本地。
+
+```json
+{
+  "streams": {"camera_1": "示例房间"},
+  "source_streams": {"camera_1": "live_1"},
+  "recording_ids": {"camera_1": "cam_demo"},
+  "recording_aliases": {"dev_demo/cam_new": "cam_demo"},
+  "camera_rotations": {"camera_1": 180, "cam_demo": 180},
+  "font_path": "",
+  "classifier_names": ["cat_a", "cat_b"],
+  "identity_aliases": {"小圆": "cat_a"}
+}
+```
+
+`streams` 的键是固定机位，值是显示名。`source_streams` 指向实际 go2rtc 流，缺省沿用机位键。`recording_ids` 关联历史 CSV 和视频里的稳定摄像头 ID。更换录像目录时，在 `recording_aliases` 用 `dev_demo/cam_new`、`cam_new` 或直接存放日期目录的 `dev_demo` 映射到历史 ID。设备与摄像头组合优先。中文标题需在 `font_path` 填本机可读的中文字体路径。配置改动后重启相关服务和 worker。
+
+疑似实时流故障时，执行 `PY nas/restart_go2rtc.py --check` 验证每路 JPEG。确需重启时，使用 `PY nas/restart_go2rtc.py --restart`。重启会短暂中断全部实时流，脚本会等待 go2rtc 恢复并逐路验证。若需要定时维护，请由 NAS 按实际使用时间安排该命令。
+
+使用微信反馈时，给巡检和 Hermes 插件所用的 Python 环境安装 `PY -m pip install ".[feedback]"`。中文别名自动生成无声调拼音，重名或多音字可显式配置拼音别名。按 README 安装插件并配置授权私聊。要从菜单建 CVAT 任务，配置 `CAT_OBSERVER_CVAT_TOKEN_FILE` 为仅服务账号可读的登录令牌文件，并设置 `CAT_OBSERVER_CVAT_URL`、`CAT_OBSERVER_CVAT_USER`。网关解释器需能运行 NAS 预标注脚本。启动后用 `help` 核对 12 项菜单。按 [README](README.md#离散点补样) 安排离散点定时任务。
+
+启用 [轨迹中断恢复](README.md#轨迹中断恢复) 时，Hermes 和 worker 需共享同一持久化任务目录，确保两方都能读写新建目录、检查点及成片。建议使用同一服务账号，或使用共享组并给任务根目录设定组继承权限。新建成片和任务状态文件在 Linux 下使用 0660。使用独立账号时也需为检查点、日志和临时文件配置共享组的默认访问权限。
+
 ## 可选的机位检查与档案检索
 
 在 `config/realtime.json` 中为每个实时流填一个显示名和录像目录名。按实际配置替换以下示例，保留原有模型字段。所有进程使用同一 `CAT_OBSERVER_TIMEZONE`，与录像文件名的时区一致。默认 UTC。

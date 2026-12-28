@@ -1,5 +1,6 @@
 """Index sealed recording hours in CSV and replay their detections without model calls."""
 
+from cat_observer.camera_health import room_names
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 import csv
@@ -173,7 +174,7 @@ def write_hour(index, day, hour, root, ffmpeg, models, versions, progress, detec
     if split:
         (folder / "furniture").mkdir(exist_ok=True)
     manifest = {}
-    for camera, all_clips in recordings(root, day).items():
+    for camera, all_clips in recordings(root, day, config.get("recording_aliases")).items():
         rotation = config.get("camera_rotations", {}).get(camera, 0)
         clips = clips_in_hour(all_clips, hour)
         if not clips:
@@ -260,10 +261,12 @@ def cached_observations(index, day, camera, clips, ffmpeg, request, counts, betw
             yield tick, image, selected[tick]
 
 
-def render_cached(index, day, root, job, ffmpeg, request, completed, report, between_hours, *, camera_rotations=None):
+def render_cached(index, day, root, job, ffmpeg, request, completed, report, between_hours, *, camera_rotations=None, config=None):
     completed = dict(completed)
     rotations = camera_rotations or {}
-    sources = recordings(root, day)
+    config = config or {}
+    rooms = room_names(config)
+    sources = recordings(root, day, config.get("recording_aliases"))
     cameras = set()
     for hour in hours(request["start"], request["end"]):
         ready = hour_folder(index, day, hour) / "ready.json"
@@ -276,7 +279,8 @@ def render_cached(index, day, root, job, ffmpeg, request, completed, report, bet
         stream = cached_observations(index, day, camera, sources.get(camera, ()), ffmpeg, request,
                                      counts, between_hours, rotation=rotations.get(camera, 0))
         result = render_camera(day, camera, stream, job, ffmpeg, report, request["start"], request["end"],
-                               request.get("trail"), timeline_fps=TIMELINE_FPS)
+                               request.get("trail"), timeline_fps=TIMELINE_FPS,
+                               room=rooms.get(camera), font_path=config.get("font_path"))
         result.update({key: counts[key] for key in (
             "indexed_frames", "litter_analyzed_frames", "eligible_frames", "changed_source_hours", "decode_failed_clips",
             "index_decode_failed_clips")})

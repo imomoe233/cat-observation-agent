@@ -9,6 +9,8 @@ description = "家庭多摄像头猫咪观察 Agent"
 requires-python = ">=3.11"
 
 [project.optional-dependencies]
+feedback = ["pypinyin>=0.51,<1", "Pillow"]
+workflow = ["langgraph>=1,<2", "langgraph-checkpoint-sqlite>=3,<4"]
 gpu = [
   "ultralytics>=8.4,<9", "openvino>=2025",
 ]
