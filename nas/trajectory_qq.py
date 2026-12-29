@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import re
 
-from trajectory_job import CONFIG, JOB_ROOT, PROJECT, default_request, job_date, request_path, video_diagnostics
+from trajectory_job import CONFIG, JOB_ROOT, PROJECT, default_request, event, request_path, video_diagnostics
+from trajectory_outbox import DAILY_READY, read_events
 from cat_observer.camera_health import load_config, room_names
 from trajectory_litter import LONG_STAY_SECONDS, REPORT_NAME, REPORT_VERSION
 
@@ -37,35 +38,28 @@ def check_latest_hour(jobs, config, review):
 
 
 def pending(jobs, since, display_root=None, *, config=None, review=None, receipts=None):
-    daily_cursor = jobs / "index" / ".next-date"
-    if not daily_cursor.is_file():
-        return
-    scheduled_before = date.fromisoformat(daily_cursor.read_text().strip())
-    candidates = [*jobs.glob("20??-??-??__trail-v4/state.json"),
-                  *jobs.glob("videos/20??-??-??/daily/state.json")]
-    for status_path in sorted(candidates, key=lambda path: job_date(path.parent)):
-        job = status_path.parent
-        day = job_date(job)
+    """Read the producer's outbox without modifying it or re-running recognition."""
+    for entry in sorted(read_events(jobs), key=lambda item: item["recording_date"]):
+        if entry["kind"] != DAILY_READY or datetime.fromisoformat(entry["completed_at"]) < since:
+            continue
+        day = date.fromisoformat(entry["recording_date"])
         if receipts and any((receipts / f"{day}{suffix}.json").exists() for suffix in ("", "__trail-v4")):
             continue
-        request = default_request(day)
-        if day >= scheduled_before or job != request_path(jobs, request):
+        job = request_path(jobs, default_request(day))
+        if entry["directory"] != job.relative_to(jobs).as_posix():
             continue
-        state = json.loads(status_path.read_text(encoding="utf-8"))
-        if (state.get("source") != "recordings-hourly" or state.get("phase") != "finished"
-                or state.get("status") not in {"complete", "partial"}
-                or state.get("request") != request
-                or datetime.fromisoformat(state["updated_at"]) < since):
+        videos = [job / name for name in entry["files"] if re.fullmatch(r"cam_[a-zA-Z0-9_-]+\.mp4", name)]
+        if not videos or len(videos) != len(entry["files"]) or not all(p.is_file() and p.stat().st_size for p in videos):
             continue
-        filenames = [result["file"] for result in state["completed"].values() if result.get("file")]
-        videos = sorted(job / name for name in filenames if re.fullmatch(r"cam_[a-zA-Z0-9_-]+\.mp4", name))
-        if videos and len(videos) == len(filenames) and all(p.is_file() and p.stat().st_size for p in videos):
-            report = jobs / "index" / day.isoformat() / REPORT_NAME
-            visits = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None
-            diagnostics = video_diagnostics(config, day.isoformat(), state["completed"], review)
-            status = "partial" if diagnostics else state["status"]
-            message = reminder(day, (display_root or jobs) / job.relative_to(jobs), videos, status, visits, config)
-            yield day.isoformat(), "\n".join([message, *diagnostics])
+        report = jobs / "index" / day.isoformat() / REPORT_NAME
+        visits = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None
+        if not visits or visits.get("schema_version") != REPORT_VERSION:
+            visits = entry.get("litter")
+        cameras = {video.stem: {"file": video.name} for video in videos}
+        diagnostics = video_diagnostics(config, day.isoformat(), cameras, review)
+        status = "partial" if diagnostics else entry["status"]
+        message = reminder(day, (display_root or jobs) / job.relative_to(jobs), videos, status, visits, config)
+        yield day.isoformat(), "\n".join([message, *diagnostics])
 
 
 def reminder(day, job, videos, status, visits, config=None):
@@ -124,31 +118,49 @@ async def deliver(jobs, since, openid, hermes_home, display_root=None, *, config
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            event(jobs, "qq", "check_skipped_busy")
+            return 0
         try:
             check_latest_hour(jobs, config, review)
         except (OSError, ValueError, KeyError):
+            event(jobs, "qq", "camera_check_failed")
             print("小时机位检查失败，原因未知", flush=True)
         notices = list(pending(jobs, since, display_root, config=config, review=review, receipts=receipts))
         if not notices:
-            return
+            event(jobs, "qq", "check_finished", pending=0)
+            return 0
         async with httpx.AsyncClient(timeout=20) as client:
             token = await client.post("https://bots.qq.com/app/getAppAccessToken",
                                       json={"appId": str(app_id), "clientSecret": str(secret)})
             token.raise_for_status()
             headers = {"Authorization": "QQBot " + token.json()["access_token"]}
-            for job, content in notices:
-                response = await client.post(f"https://api.sgroup.qq.com/v2/users/{openid}/messages",
-                                             headers=headers, json={"msg_type": 0, "content": content})
-                response.raise_for_status()
-                message_id = response.json().get("id")
-                if not message_id:
-                    raise ValueError("QQ 未返回消息回执")
-                receipt = receipts / f"{job}.json"
-                staged = receipt.with_suffix(".tmp")
-                staged.write_text(json.dumps({"message_id": message_id}) + "\n", encoding="utf-8")
-                staged.replace(receipt)
-                print(f"{job} QQ 私聊已接受完成提醒", flush=True)
+            failures = 0
+            for day, content in notices:
+                event_id = f"daily-trajectory/{day}"
+                try:
+                    response = await client.post(f"https://api.sgroup.qq.com/v2/users/{openid}/messages",
+                                                 headers=headers, json={"msg_type": 0, "content": content})
+                    response.raise_for_status()
+                    message_id = response.json().get("id")
+                    if not message_id:
+                        raise ValueError("QQ 未返回消息回执")
+                    receipt = receipts / f"{day}.json"
+                    staged = receipt.with_suffix(".tmp")
+                    staged.write_text(json.dumps({"message_id": message_id, "event_id": event_id}) + "\n",
+                                      encoding="utf-8")
+                    staged.replace(receipt)
+                except (OSError, ValueError, httpx.HTTPError) as error:
+                    failures += 1
+                    status = getattr(getattr(error, "response", None), "status_code", None)
+                    event(jobs, "qq", "notification_failed", recording_date=day, event_id=event_id,
+                          error_type=type(error).__name__, http_status=status)
+                    print(f"{day} QQ 私聊投递未确认，下一轮重试", flush=True)
+                    continue
+                event(jobs, "qq", "notification_delivered", recording_date=day, event_id=event_id)
+                print(f"{day} QQ 私聊已接受完成提醒", flush=True)
+            event(jobs, "qq", "check_finished", pending=len(notices), delivered=len(notices) - failures,
+                  failed=failures)
+            return int(bool(failures))
 
 
 def main():
@@ -177,7 +189,7 @@ def main():
         print("QQ 私聊目标及发件配置检查通过")
         return
     try:
-        asyncio.run(deliver(args.jobs, args.since, args.openid, hermes_home, args.display_root,
+        return asyncio.run(deliver(args.jobs, args.since, args.openid, hermes_home, args.display_root,
                             config=load_config(args.config), review=args.review_dir))
     except Exception as error:
         status = getattr(getattr(error, "response", None), "status_code", None)

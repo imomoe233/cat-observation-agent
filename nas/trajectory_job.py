@@ -1,6 +1,7 @@
 """Queue or retrieve dated replays from Hermes. A NAS worker executes the queue."""
 
 import argparse
+from collections import Counter
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from math import isfinite
@@ -13,6 +14,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from cat_observer.camera_health import diagnose, load_config, room_names
+from trajectory_outbox import DAILY_READY, append_events, read_events
 
 PROJECT = Path(__file__).resolve().parents[1]
 JOB_ROOT = PROJECT / "runs/trajectory"
@@ -264,11 +266,117 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
+def reconcile_notifications(jobs):
+    """Rebuild missed daily notifications after a restart, including older completed jobs."""
+    from trajectory_litter import REPORT_NAME
+
+    cursor = jobs / "index/.next-date"
+    if not cursor.is_file():
+        return []
+    scheduled_before = date.fromisoformat(cursor.read_text().strip())
+    known = {entry["id"] for entry in read_events(jobs)}
+    candidates = [*jobs.glob("20??-??-??__trail-v4/state.json"),
+                  *jobs.glob("videos/20??-??-??/daily/state.json")]
+    notices = []
+    for path in sorted(candidates, key=lambda p: job_date(p.parent)):
+        job = path.parent
+        day = job_date(job)
+        identifier = f"daily-trajectory/{day.isoformat()}"
+        request = default_request(day)
+        if identifier in known or day >= scheduled_before or job != request_path(jobs, request):
+            continue
+        state = read_json(path)
+        if (state.get("source") != "recordings-hourly" or state.get("phase") != "finished"
+                or state.get("status") not in {"complete", "partial"} or state.get("request") != request):
+            continue
+        files = sorted(item["file"] for item in state["completed"].values() if item.get("file"))
+        if not files or not all(re.fullmatch(r"cam_[A-Za-z0-9_-]+\.mp4", name)
+                                and (job / name).is_file() and (job / name).stat().st_size for name in files):
+            continue
+        report = read_json(jobs / "index" / day.isoformat() / REPORT_NAME)
+        visits = None
+        if report:
+            visits = {key: report[key] for key in ("schema_version", "covered_hours", "incomplete")}
+            visits["cats"] = {label: {field: summary[field] for field in ("in_litter_frames", "over_5_seconds")}
+                              for label, summary in report["cats"].items()}
+        notices.append({"id": identifier, "kind": DAILY_READY, "recording_date": day.isoformat(),
+                        "completed_at": state["updated_at"], "status": state["status"],
+                        "directory": job.relative_to(jobs).as_posix(), "files": files, "litter": visits})
+    return append_events(jobs, notices)
+
+
+def overview(jobs, config=None, *, now=None, hermes_home=None):
+    """Separate the hourly backlog from the state of yesterday's video."""
+    now = now or datetime.now(ZONE)
+    index = jobs / "index"
+    cursor = index / ".next-hour"
+    next_hour = datetime.fromisoformat(cursor.read_text().strip()) if cursor.is_file() else None
+    sealed = (now - GRACE).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    pending_hours = max(0, int((sealed - next_hour).total_seconds() // 3600) + 1) if next_hour else None
+    worker = read_json(jobs / "logs/worker-current.json")
+    yesterday = now.date() - timedelta(days=1)
+    job = request_path(jobs, default_request(yesterday))
+    state = status(job)
+    confirmed = state.get("completed", {})
+    outputs = [item["file"] for item in confirmed.values()
+               if re.fullmatch(r"cam_[A-Za-z0-9_-]+\.mp4", item.get("file") or "")
+               and (job / item["file"]).is_file() and (job / item["file"]).stat().st_size]
+    rooms = room_names(config)
+    counts = Counter()
+    for path in video_jobs(jobs):
+        try:
+            counts[status(path)["status"]] += 1
+        except ValueError:
+            continue
+    alerts = []
+    if not worker:
+        alerts.append("worker_heartbeat_missing")
+    else:
+        phase = worker["phase"]
+        if phase in {"unavailable", "index_retry"}:
+            alerts.append(f"worker_{phase}")
+        deadline = timedelta(minutes=3 if phase == "idle" else 30)
+        if now - datetime.fromisoformat(worker["at"]) > deadline:
+            alerts.append("worker_heartbeat_stale")
+        if worker.get("camera") in rooms:
+            worker["room"] = rooms[worker["camera"]]
+    if pending_hours is None or pending_hours > 1:
+        alerts.append("hourly_index_behind")
+    if state["status"] == "failed":
+        alerts.append("daily_render_failed")
+    if state["status"] == "not_requested" and now.hour * 60 + now.minute >= 30:
+        alerts.append("daily_job_missing")
+    if state["status"] in {"partial", "no_video", "no_recordings"}:
+        alerts.append(f"daily_{state['status']}")
+    if state["status"] == "complete" and len(outputs) != len(confirmed):
+        alerts.append("daily_outputs_missing")
+    schedule = None
+    if hermes_home:
+        try:
+            document = read_json(hermes_home / "cron/jobs.json")
+            if document:
+                keys = ("name", "enabled", "no_agent", "last_status", "last_run_at", "next_run_at")
+                schedule = [{k: item.get(k) for k in keys} for item in document.get("jobs", ())
+                            if item.get("name", "").startswith(("cat-trajectory-", "小猫在哪"))]
+        except PermissionError:
+            alerts.append("cron_status_unavailable")
+    return {"at": now.isoformat(timespec="seconds"), "alerts": alerts, "worker": worker,
+            "camera_check": read_json(jobs / "logs/last-camera-check.json"),
+            "next_hour": next_hour.isoformat() if next_hour else None,
+            "latest_sealed_hour": sealed.isoformat(), "pending_hours": pending_hours,
+            "indexed_today": sum(1 for _ in (index / now.date().isoformat()).glob("*/ready.json")),
+            "jobs": dict(counts), "cron": schedule,
+            "yesterday": {"date": yesterday.isoformat(), "status": state["status"], "phase": state.get("phase"),
+                          "updated_at": state.get("updated_at"), "path": job.relative_to(jobs).as_posix(),
+                          "videos": sorted(outputs), "rooms": {name: rooms.get(Path(name).stem, Path(name).stem)
+                                                              for name in outputs}}}
+
+
 def event(jobs, component, action, **fields):
     now = datetime.now(ZONE)
     folder = jobs / "logs"
-    folder.mkdir(parents=True, exist_ok=True)
-    row = {"at": now.isoformat(timespec="seconds"), "event": action, **fields}
+    folder.mkdir(mode=0o2770, parents=True, exist_ok=True)
+    row = {"at": now.isoformat(timespec="seconds"), "component": component, "event": action, **fields}
     with (folder / f"{now:%Y-%m-%d}.{component}.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps(row, ensure_ascii=False) + "\n")
     if component == "worker":
@@ -362,8 +470,19 @@ def worker(jobs, recordings, config_path, ffmpeg):
         staged.replace(cursor)
         return True
 
+    def sync_outbox():
+        try:
+            for notice in reconcile_notifications(jobs):
+                event(jobs, "notifications", "daily_queued", date=notice["recording_date"])
+        except (OSError, ValueError, KeyError) as error:
+            event(jobs, "notifications", "outbox_failed", error=str(error))
+
     last_idle = 0
+    last_sync = None
     while True:
+        if last_sync is None or time.monotonic() - last_sync >= 300:
+            sync_outbox()
+            last_sync = time.monotonic()
         did_work = schedule()
         next_day = date.fromisoformat(daily.read_text())
         if sealed(next_day, 23):
@@ -422,6 +541,8 @@ def worker(jobs, recordings, config_path, ffmpeg):
                 progress["phase"] = "finished"
                 write_state(job, status=state, sample_fps=3, video_fps=60, **progress)
                 event(jobs, "worker", "render_finished", job=job.name, status=state)
+                if req == default_request(day) and state in {"complete", "partial"}:
+                    sync_outbox()
             except Exception as error:
                 write_state(job, status="failed", error=str(error), **progress)
                 event(jobs, "worker", "render_failed", job=job.name, error=str(error))
@@ -429,7 +550,7 @@ def worker(jobs, recordings, config_path, ffmpeg):
             did_work = True
             break
         if not did_work:
-            if time.monotonic() - last_idle >= 30:
+            if time.monotonic() - last_idle >= 30 and not any(until > time.monotonic() for until in delays.values()):
                 event(jobs, "worker", "idle", next_hour=cursor.read_text().strip())
                 last_idle = time.monotonic()
             time.sleep(3)
@@ -454,7 +575,8 @@ def main(workflow=None):
                            help="画上轨迹后等待淡化的成片播放秒数，随后渐变 1 秒")
         child.add_argument("--trail-jump-distance", type=trail_value(positive=True),
                            default=DEFAULT_TRAIL["jump_distance"], help="断开过远连线的像素距离（576×320）")
-    commands.add_parser("overview")
+    for command in ("overview", "monitor"):
+        commands.add_parser(command).add_argument("--hermes-home", type=Path)
     catalog = commands.add_parser("list-ready")
     catalog.add_argument("--before", type=date.fromisoformat)
     fetch = commands.add_parser("fetch-ready")
@@ -467,15 +589,13 @@ def main(workflow=None):
     if args.command == "worker":
         worker(args.jobs.resolve(), args.recordings.resolve(), args.config, args.ffmpeg)
         return
-    if args.command == "overview":
-        worker_state = read_json(args.jobs / "logs/worker-current.json")
-        if worker_state and worker_state.get("camera"):
-            worker_state["room"] = room_names(load_config(args.config)).get(worker_state["camera"])
-        counts = {}
-        for path in video_jobs(args.jobs):
-            state = status(path)["status"]
-            counts[state] = counts.get(state, 0) + 1
-        print(json.dumps({"worker": worker_state, "jobs": counts}, ensure_ascii=False))
+    if args.command in {"overview", "monitor"}:
+        result = overview(args.jobs, load_config(args.config), hermes_home=args.hermes_home)
+        print(json.dumps(result, ensure_ascii=False))
+        if args.command == "monitor":
+            event(args.jobs, "hermes", "monitor", snapshot=result)
+            if result["alerts"]:
+                raise SystemExit(1)
         return
     if args.command == "list-ready":
         print(json.dumps(ready_date_page(args.jobs, datetime.now(ZONE).date(), args.before), ensure_ascii=False))

@@ -34,7 +34,9 @@ Use cat_current_location for live questions and cat_timeline or cat_daily_summar
 
 通过微信或 QQ 发送轨迹时，给 `submit`、`status`、`wait` 或 `fetch-ready` 加 `--mobile-only`，只发送返回的 `MEDIA:` 聊天版，每路一次。旧成片缺少聊天版时提供 NAS 文件位置。QQ 自动日报只发文字和保存路径。
 
-启用可选 LangGraph 工作流时，用 `PY nas/trajectory_flow.py submit` 提交并记录返回的 thread_id。重启后用 `PY nas/trajectory_flow.py resume <thread_id>` 取回状态和现有聊天版，或用 `recover` 扫描待恢复状态。保持相同的任务目录。恢复只核对已有任务，不主动推送。按 README 使用 NAS 的 `nas/trajectory_job.py submit`、`status` 和 `retry`。视频按摄像头分别生成，结果和索引按日期存放。先读取任务状态再回答。`queued` 或 `running` 仍在处理，`complete` 或 `partial` 才有可用成片，说明缺失范围。
+启用可选 LangGraph 工作流时，用 `PY nas/trajectory_flow.py submit` 提交并记录返回的 thread_id。重启后用 `PY nas/trajectory_flow.py resume <thread_id>` 取回状态和现有聊天版，或用 `recover` 扫描待恢复状态。保持相同的任务目录。恢复只核对已有任务，不主动推送。用户问进度或是否积压时，先用 `PY nas/trajectory_job.py overview`，按 `pending_hours` 报告已封存但待识别的小时数，分别说明当前 worker 心跳和昨日成片状态。当天尚未封存的小时不计为积压。检查 `alerts` 和最近一小时机位诊断，缺少心跳时说明无法核实服务状态。QQ 日报按 `logs/notification-outbox.jsonl` 的待发送事件和私聊回执核对，成片完成与投递成功分别报告。
+
+按 README 使用 NAS 的 `nas/trajectory_job.py submit`、`status` 和 `retry`。视频按摄像头分别生成，结果和索引按日期存放。先读取任务状态再回答。`queued` 或 `running` 仍在处理，`complete` 或 `partial` 才有可用成片，说明缺失范围。
 
 录像先采样后识别。默认每秒 3 帧，静止时 1 帧。模型在识别过程中定位猫和猫砂盆，猫中心进入检测框即在同一次扫描中增加到每秒 10 帧，并保留约 1 秒尾部。渲染只使用已写入小时 CSV 的观测位置。任一身份不确定的画面不进入成片，但同帧其余已知身份仍可参与进盆统计。
 

@@ -126,8 +126,9 @@ def worker_warning(jobs):
     if worker["phase"] == "unavailable":
         return "渲染服务暂不可用，已保存任务，可稍后恢复"
     age = datetime.now(jobs_api.ZONE) - datetime.fromisoformat(worker["at"])
-    if age > timedelta(minutes=30):
-        return "渲染服务心跳超过 30 分钟未更新，已保存任务，请核对服务状态"
+    minutes = 3 if worker["phase"] == "idle" else 30
+    if age > timedelta(minutes=minutes):
+        return f"渲染服务心跳超过 {minutes} 分钟未更新，已保存任务，请核对服务状态"
     return None
 
 

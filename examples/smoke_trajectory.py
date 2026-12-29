@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "nas"))
 
 from trajectory_index import render_cached, write_hour
-from trajectory_job import default_request, fetch_ready_trajectory, publish, ready_date_page, write_state
+from trajectory_job import (default_request, event, fetch_ready_trajectory, overview, publish,
+                            ready_date_page, reconcile_notifications, write_state)
+from trajectory_outbox import read_events
 from trajectory_litter import daily_visits, write_daily_visits
 from trajectory_qq import pending
 
@@ -76,7 +78,27 @@ def main():
         write_daily_visits(index, day, ("cat_a", "cat_b"))
         write_state(daily_job, status="complete", phase="finished", source="recordings-hourly",
                     request=daily_request, completed={"cam_demo": rendered})
-        notices = dict(pending(output / "jobs", datetime.fromisoformat("2026-01-01T00:00:00+00:00")))
+        jobs = output / "jobs"
+        since = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+        assert not list(pending(jobs, since))
+        assert len(reconcile_notifications(jobs)) == 1
+        assert not reconcile_notifications(jobs)
+        assert len(read_events(jobs)) == 1
+        notices = dict(pending(jobs, since))
+        receipts = output / "receipts"
+        receipts.mkdir()
+        (receipts / "2026-01-01.json").write_text("{}", encoding="utf-8")
+        assert not list(pending(jobs, since, receipts=receipts))
+        (index / "2026-01-01/litter-visits.json").unlink()
+        assert dict(pending(jobs, since)) == notices
+        (index / ".next-hour").write_text("2026-01-02T00:00:00+00:00", encoding="utf-8")
+        event(jobs, "worker", "idle")
+        now = datetime.fromisoformat("2026-01-02T00:30:00+00:00")
+        health = overview(jobs, now=now)
+        assert health["pending_hours"] == 0 and health["yesterday"]["videos"] == [video.name]
+        assert "hourly_index_behind" not in health["alerts"]
+        health = overview(jobs, now=now.replace(hour=2))
+        assert health["pending_hours"] == 2 and "hourly_index_behind" in health["alerts"]
         assert "cat_a · 盆内 29 帧 · 停留超过 5 秒 0 次" in notices["2026-01-01"]
         assert video.name in notices["2026-01-01"]
         assert ready_date_page(output / "jobs", day)["items"][0]["date"] == day.isoformat()

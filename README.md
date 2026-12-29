@@ -210,7 +210,18 @@ PY examples/smoke_trajectory.py
 
 查询、等待或重试时带上与提交时相同的日期、过滤条件和样式。省略过滤条件即请求全天。可用 `--trail-transparency`、`--trail-fade-after`、`--trail-jump-distance` 自定义样式。若设置 `CAT_CALICO_IDENTITY` 为一个配置中的身份 ID，该身份按播放时间连续在黑、橘、白之间渐变。安装新的模型后保留旧索引，可按需清理和重跑自己指定的日期。
 
+### 轨迹任务状态
+
+```bash
+PY nas/trajectory_job.py overview
+PY nas/trajectory_job.py monitor
+```
+
+`overview` 只读查询。`pending_hours` 只计算已过封存宽限期的小时，`indexed_today` 表示今日已生成的小时索引。`yesterday` 单独显示昨日成片状态和实际存在的文件。闲置心跳超过 3 分钟或工作中心跳超过 30 分钟才标记超时。若需要同时核对 Hermes 任务状态，在子命令后加 `--hermes-home` 和本机的 Hermes 数据目录。`monitor` 将同一份状态写入 `logs/日期.hermes.jsonl`，出现告警时退出码为 1，适合定时巡检。
+
 ### QQ 私聊日报
+
+升级后先重启 NAS worker。全天任务完成后，worker 在 `runs/trajectory/logs/notification-outbox.jsonl` 写入一条按录像日期去重的事件。启动时和每 5 分钟补查遗漏记录。QQ 脚本只读取这个队列，根据接收人的回执跳过已成功发送的日期。单日失败仍会处理其他日期，下次执行重试失败项。相关日志在 `logs/日期.qq.jsonl`。
 
 在 Hermes 所在环境用同一任务卷读取结果。先验证一个当前已知的 QQ **私聊** OpenID，该脚本会核对 Hermes 的会话目录。预览无需配置 QQ 登录。将示例日期换成通知开始时间，保留时区。
 
@@ -299,7 +310,7 @@ PY nas/trajectory_job.py overview
 | 家具分割首轮显存增长、每批变慢 | 检查 `nvidia-smi` 和训练日志。在新训练中减少 `--segment-batch`。有检查点时保留原目录和日志。 |
 | `--prepare-only` 提示目标数据集已存在 | 如果是恢复同一轮，使用已经准备的 `--output`。新一轮归档旧任务目录或使用另一个数据集根路径。 |
 | 本地能查位置，Hermes 查询却超时 | 先在与 MCP 相同的运行环境验证 `/health` 和 `/locate`，再检查容器网络、`--realtime-url` 和 go2rtc 流状态。 |
-| 已生成视频，QQ 仍未收到日报 | 检查输出文件、日报队列以及 Hermes 的投递回执，分别确认渲染成功和消息投递成功。 |
+| 已生成视频，QQ 仍未收到日报 | 检查输出文件、通知队列、QQ 日志与 Hermes 投递回执。若队列为空，确认新版本 worker 已启动，并核对 `--since` 与生成时间。 |
 
 ## 数据与许可证
 
