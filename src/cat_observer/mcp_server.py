@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -14,12 +15,14 @@ from urllib.request import urlopen
 from .history import DEFAULT_HISTORY_DIR, ObservationHistory
 from .query_tools import call_tool
 from . import camera_health
-from .knowledge import retrieve
+from .knowledge import rank, retrieve
 
 
 def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bool = False,
                  knowledge_dir: Path | None = None, camera_config: Path | None = None,
-                 recordings_dir: Path | None = None, review_dir: Path | None = None):
+                 recordings_dir: Path | None = None, review_dir: Path | None = None,
+                 trajectory_dir: Path | None = None, camera_ids: tuple[str, ...] = (),
+                 ranker=rank):
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as error:
@@ -29,6 +32,9 @@ def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bo
     config = camera_health.load_config(camera_config) if camera_config else None
     if camera_config and not config:
         raise ValueError("请填写 streams 和 recording_ids")
+
+    def resolve_identity(name):
+        return name if re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) else None
 
     if config:
         @server.tool()
@@ -56,7 +62,7 @@ def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bo
             """仅限授权私聊。按身份 ID、日期和关键词检索私有档案，返回资料原文及出处。"""
             try:
                 return retrieve(knowledge_dir, cat_name, query=query, category=category,
-                                start_date=start_date, as_of=as_of, limit=limit)
+                                start_date=start_date, as_of=as_of, limit=limit, ranker=ranker)
             except ValueError as error:
                 return {"status": "error", "message": str(error)}
             except OSError:
@@ -122,6 +128,32 @@ def build_server(history_dir: Path, realtime_url: str | None = None, *, demo: bo
             observation.pop("image_path", None)
         return result
 
+    if trajectory_dir is not None:
+        from .evidence import litter_visits, ready_videos
+        if not camera_ids or len(set(camera_ids)) != len(camera_ids) or any(
+            not re.fullmatch(r"cam_[a-zA-Z0-9_-]+", c) for c in camera_ids
+        ):
+            raise ValueError("启用轨迹查询时需指定有效的录像机位")
+
+        @server.tool()
+        def cat_litter_visits(cat_name: str, date: str) -> dict[str, Any]:
+            """只读查询指定猫在录像日期中停留超过5秒的进盆次数、时间与机位覆盖。"""
+            try:
+                cat_id = resolve_identity(cat_name)
+                if not cat_id:
+                    return {"status": "error", "message": "未知身份"}
+                return litter_visits(trajectory_dir, date, cat_id, camera_ids)
+            except (ValueError, KeyError, TypeError, OSError):
+                return {"status": "error", "message": "录像日期或进盆报告不可用"}
+
+        @server.tool()
+        def cat_ready_videos(date: str) -> dict[str, Any]:
+            """仅查询全天各路已有聊天版视频文件名。视频为全屋轨迹，不按猫筛选。"""
+            try:
+                return ready_videos(trajectory_dir, date, camera_ids)
+            except (ValueError, KeyError, TypeError, OSError):
+                return {"status": "error", "message": "录像日期或成片状态不可用"}
+
     return server
 
 
@@ -144,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--history-dir", type=Path, default=DEFAULT_HISTORY_DIR)
     parser.add_argument("--realtime-url", default=None, help="实时定位服务地址")
     parser.add_argument("--demo", action="store_true", help="使用合成实时位置，不连接摄像头或 NAS")
+    parser.add_argument("--trajectory-dir", type=Path, help="只读轨迹根目录，包含 index 和 videos")
+    parser.add_argument("--camera-id", action="append", default=[], help="预期录像机位，可重复指定")
+    parser.add_argument("--bge-dir", type=Path, help="可选的本地 BGE ONNX 模型目录")
     parser.add_argument("--knowledge-dir", type=Path, help="私有猫咪档案目录")
     parser.add_argument("--camera-config", type=Path, help="包含实时流和录像编号映射的配置文件")
     source = parser.add_mutually_exclusive_group()
@@ -152,17 +187,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--transport", choices=["stdio"], default="stdio")
     parser.add_argument("--self-test", action="store_true", help="用官方客户端列出并调用工具后退出")
     arguments = parser.parse_args(argv)
-    if arguments.demo and (arguments.knowledge_dir or arguments.camera_config):
+    if arguments.demo and (arguments.knowledge_dir or arguments.camera_config or arguments.trajectory_dir):
         parser.error("演示模式仅使用合成数据")
     if arguments.camera_config and not (arguments.recordings_dir or arguments.review_dir):
         parser.error("启用机位检查时请指定 --recordings-dir 或 --review-dir")
+    if arguments.bge_dir and not arguments.knowledge_dir:
+        parser.error("--bge-dir 需要 --knowledge-dir")
+    if arguments.trajectory_dir and not arguments.camera_id:
+        parser.error("--trajectory-dir 需要至少一项 --camera-id")
+    ranker = rank
+    if arguments.bge_dir:
+        from .bge import BgeRanker
+        ranker = BgeRanker(arguments.bge_dir)
     if arguments.self_test:
         result = asyncio.run(verify_server(arguments.history_dir.resolve()))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return int(result["status"] != "ok")
     server = build_server(arguments.history_dir.resolve(), arguments.realtime_url, demo=arguments.demo,
                           knowledge_dir=arguments.knowledge_dir, camera_config=arguments.camera_config,
-                          recordings_dir=arguments.recordings_dir, review_dir=arguments.review_dir)
+                          recordings_dir=arguments.recordings_dir, review_dir=arguments.review_dir,
+                          trajectory_dir=arguments.trajectory_dir, camera_ids=tuple(arguments.camera_id), ranker=ranker)
     server.run(transport=arguments.transport)
     return 0
 

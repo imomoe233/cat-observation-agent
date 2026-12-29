@@ -2,7 +2,7 @@
 
 多摄像头猫咪定位、轨迹回放和猫砂盆活动统计。NAS 使用 OpenVINO 做检测、分割和身份分类，按小时把录像识别结果写入 CSV。Hermes 或其他 MCP 客户端读取结构化的实时定位结果。CVAT 负责人工复核，工作站训练并导出模型。
 
-[安装与验收手册](INSTALL.md) · [给 Codex 的项目说明](AGENTS.md) · [训练与发布](#训练与发布顺序) · [拆分训练](#工作站拆分训练与身份方案对比) · [离线轨迹](#nas-小时识别每日轨迹和进盆统计)
+[完整伪代码](#小猫-agent-完整伪代码) · [安装与验收手册](INSTALL.md) · [给 Codex 的项目说明](AGENTS.md) · [训练与发布](#训练与发布顺序) · [拆分训练](#工作站拆分训练与身份方案对比) · [离线轨迹](#nas-小时识别每日轨迹和进盆统计)
 
 | 我想做什么 | 从哪里开始 |
 | --- | --- |
@@ -29,6 +29,625 @@ flowchart LR
     S --> V[用同一批验证录像比较身份方案]
 ```
 
+## 小猫 Agent 完整伪代码
+
+从 `接收消息` 开始读。下面把对话、工具、后台服务和训练写在同一段伪代码里，中文函数名表示职责，英文名称对应源码或数据字段，实际入口见文末。各入口由不同事件触发。用户提问只走匹配的分支，后台识别、通知和人工训练各自有独立的启动条件。
+
+第一次阅读可以直接搜索 `例 A()`，沿着 `call_0` 找到进盆查询，再反向追踪日报和小时索引。第二次搜索 `例 B()`，观察同一个任务编号在暂停、重启和取回时对应哪些文件。
+
+以「查某只猫昨天的进盆记录，结合档案，再给我轨迹」为例。LangChain 可通过 MCP 查统计、档案和已有成片。若要生成视频，由 Hermes 按用户请求走轨迹任务入口。LangChain 的 `create_agent` 内部有模型与工具循环，项目另写的 LangGraph 轨迹图负责长任务恢复。两条路径通过同一份录像产物衔接。
+
+~~~text
+# 入口由外部事件选择，下面的函数是同一个系统中的不同执行路径。
+# 例 A 从「接收消息」追踪到「每日问答」及三个 MCP 工具。
+# 例 B 从「轨迹任务」追踪到「状态图推进」和「NAS worker」。
+# 两个例子在末尾使用同一天的合成数据，便于核对同名字段。
+
+# 共享配置与数据约定
+配置 = 读取部署者提供的时区、机位映射、旋转角度、模型路径、类别顺序、阈值和授权范围
+机位 = 用稳定的录像 ID 关联实时流名、录像目录别名与房间显示名
+任务根 = runs/trajectory
+小时目录(日, 时) = 任务根/index/日/时
+进盆日报(日) = 任务根/index/日/litter-visits.json
+全天成片(日) = 任务根/videos/日/daily
+录像刻度 = 从本地午夜起算，每秒 30 刻度
+播放帧率 = 存档版 60 FPS，聊天版 30 FPS
+# 普通历史记录、录像小时索引、档案、工作流检查点、通知回执分别持久化。
+
+# 部署端绑定的参数和请求中可变的参数
+# streams[stream] → 房间显示名，source_streams[stream] → go2rtc 实际流名
+# recording_ids[stream] → 稳定机位 ID，recording_aliases[设备/源目录] → 稳定机位 ID
+# camera_rotations[stream 或机位 ID] → 旋转角度，classifier_names → 分类器输出顺序
+# allow_profile 与 allow_video 由可信宿主设置，模型不能把它们改成 true。
+
+启动():
+    读取 realtime.json，检查 streams 与 recording_ids 的键一致、各机位独立
+    若配置 cat_detector:
+        加载 cat_detector、furniture_segmenter、classifier
+        检查家具标签中没有 cat，分割输出通道数量与类别表一致
+    否则:
+        实时服务加载 segmenter 和 classifier，离线 worker 使用 detector 和 classifier
+    验证 classifier 输出维度等于 classifier_names 的长度，失败则停止启动
+    NAS 定位服务公开 /health 和 /locate，worker 按需加载 OpenVINO 模型
+    MCP 服务注册实时定位、最近位置、历史时间线、历史汇总
+    若配置机位检查: 注册 cat_camera_status 和 cat_recording_status
+    若配置私有档案: 注册档案检索，默认 TF-IDF，可选本地 BGE
+    若配置轨迹目录及预期机位: 注册进盆查询、已有成片查询
+    Hermes 连接 MCP，加载项目指令和可选微信插件
+    NAS worker 独立运行，读取只读录像源，写入持久化任务目录
+    若启用 LangGraph 恢复: 启动时可执行 recover，核对未结束任务
+    按部署配置安排巡检、离散点补样、轨迹监测和 QQ 私聊提醒
+
+# 运行时入口
+# 消息 → 接收消息；定时轮询 → NAS worker / 定时通知与监控 / 每日离散点补样
+# 人工审核结束 → 导出训练包；工作站收到训练命令 → 工作站训练与发布
+
+接收消息(会话, 原文):
+    # 会话包含渠道、私聊或群聊、会话标识。原文是用户消息，不能充当授权依据。
+    若使用微信插件: 按会话核对允许的私聊标识，过期菜单编号不作为菜单选择
+    若来自已授权微信私聊:
+        若为 help / 帮助 / 指令: 返回 12 项菜单，开启 10 分钟菜单窗口
+        若窗口内选 9 / 11 / 12 或 9+11: 返回 创建 CVAT 任务(普通帧 / 离散点 / 两类)
+        若选 7: 处理实体补充，缺编号则提示输入
+        若为 F 编号: 保存对应无框原图，进入普通帧队列，返回保存状态
+        若为猫框编号或编号加猫名: 返回 处理身份反馈(原文)
+        若为其他有效菜单项: 将选项和参数转换为任务说明
+        # 1/2 对应全部或单猫定位，3/4 对应历史查询，5 对应整图，6 对应抽帧。
+        # 8 对应合图，10 对应已生成轨迹。没有匹配到反馈格式时交给正常对话。
+    若涉及私有档案、样本或视频: 先核对授权范围，未获授权则拒绝
+    # 私聊权限由宿主或插件控制。MCP 工具本身只接收业务参数，未传入聊天账号。
+    若日期、猫名或必要参数有歧义: 先追问，按录像时区解析“今天”和“昨天”
+    若使用独立 LangChain 每日问答客户端:
+        宿主构造 Scope(cat, day, allowed_cats, allow_profile, allow_video)
+        返回 每日问答(Scope, 原文)
+    # 现有 Hermes 和独立 LangChain 客户端是两种入口，下面是 Hermes 路径。
+    否则: 由 Hermes 根据项目指令选择已注册的 MCP 工具或相应脚本
+        实时位置       → cat_current_location(猫名或全部)
+        最近历史位置   → cat_latest_locations(条数)
+        历史轨迹事件   → cat_timeline(日期, 可选临时轨迹 ID, 条数)
+        历史活动汇总   → cat_daily_summary(日期)
+        进盆次数与时间 → cat_litter_visits(猫名, 日期)，缺少工具时核对已有日报
+        档案背景       → cat_retrieve_context(猫名, 检索词, as_of=观察日)
+        查看合图       → 巡检(显示空画面参数)
+        随机抽帧       → 随机补帧(数量)
+        查询轨迹进度   → overview() 或按任务参数查 status
+        查看已有轨迹   → 查询已有轨迹菜单(日期游标) → fetch-ready(日, 仅聊天版)
+        请求生成轨迹   → 轨迹任务(日期, 时间段, 筛选身份, 绘制参数)
+    若请求涉及多个问题: 分别获得需要的证据，再合并结果
+    若当天只有部分机位有记录: 说明哪些时段或机位缺失
+    若用户询问身体状况: 区分观察事实和历史背景，说明数据无法支持诊断
+    根据工具结果组织答复，说明时间、机位、未知身份、缺失区间与证据来源
+    明确要求视频时，按实际 MEDIA 附件每路发送一次，缺少聊天版时说明保存位置
+
+每日问答(授权范围, 问题):
+    # 对应 daily_agent.py。身份与日期由宿主在进入函数前确定。
+    若 Scope.cat 不属于 Scope.allowed_cats: 抛出 PermissionError，结束请求
+    固定猫名 = Scope.cat，固定日期 = Scope.day.isoformat()
+    evidence = {}，trace = []                    # 只存活于本次请求
+    # 名称相同的工具在两个层面有不同参数。模型只看到左侧，MCP 收到右侧。
+    工具集 = {cat_litter_visits() → MCP 调用(固定猫名, 固定日期)}
+    若允许读取档案: 加入 cat_retrieve_context(query) → MCP 调用(固定猫名, 截止日, query, limit=3)
+    若允许查看视频: 加入 cat_ready_videos() → MCP 调用(固定日期)
+    每个工具用 StructuredTool.from_function(coroutine=异步函数, name, description, args_schema) 封装
+    NoArguments = 空参数结构，extra="forbid"
+    ProfileQuery = 仅允许 query，1 至 200 个字符，extra="forbid"
+    schemas = {工具.name: 工具.args_schema}
+    # 没有档案或视频授权时，对应工具不进入 tools 和 schemas。
+    Agent = create_agent(模型, 工具集, 系统提示词, 校验与审计中间件, 工具调用上限=4)
+    # 以下循环由 Agent.ainvoke 执行，框架内部使用 LangGraph。
+    调用 Agent.ainvoke({"messages": [{"role": "user", "content": 问题}]}, {"recursion_limit": 12})
+    # 下面展开这一次调用的内部循环。实际代码只调用一次 ainvoke。
+    消息 = [HumanMessage(问题)]
+    重复直到模型结束或到达调用上限:
+        回复 = 模型(消息, 工具名称、说明和参数结构)
+        消息追加 AIMessage(回复)
+        若无 tool_calls: 结束循环
+        对回复中的各个工具请求，允许并行执行:
+            # 例如 call_0 = {name: "cat_litter_visits", args: {}, id: "call_0"}
+            调用结果 = 审计并执行(工具请求, schemas, evidence, trace, Scope)
+            消息追加 ToolMessage(content=调用结果, tool_call_id=工具请求.id)
+        # 下一轮模型能看到本轮工具返回值，按需继续调用或输出最终消息。
+    若 evidence 中无 cat_litter_visits: trace 追加该工具的 not_called 标记
+    # 模型最后的自由文本不参与计数。程序读取 evidence 生成最终报告。
+    报告 = 格式化报告(Scope, evidence)
+    返回 {answer: 报告, trace: trace, evidence: evidence}
+
+格式化报告(Scope, evidence):
+    首行写入观察日期与猫名
+    若进盆工具状态为 ok 或 partial:
+        写入 over_5_seconds 和各机位的 camera_hours / 24
+        若 partial: 追加“录像覆盖不完整，无法确认全天总次数”
+        对每条 visit: 将 start_seconds 换算为 HH:MM:SS，显示 duration_seconds
+    否则: 写入“没有可核实的进盆统计，无法确定次数”
+    若 Scope.allow_profile:
+        只在档案状态为 ok 时引用 date、text 和 source，缺少记录则说明暂无可引用背景
+    若 Scope.allow_video:
+        只列已取得的全屋聊天版文件名，缺少文件则说明暂无可取回的轨迹
+    返回拼接后的文本
+
+审计并执行(工具请求, schemas, evidence, trace, Scope):
+    开始计时，name = 工具请求.name，调用结果 = 空
+    尝试:
+        若 name 不在 schemas: 拒绝调用
+        用 schemas[name].model_validate(工具请求.args) 校验原始参数
+        若 name 是进盆或成片查询且 evidence 中已有同名结果: 调用结果 = evidence[name]
+        否则:
+            将 Scope 中的猫名、日期注入参数，调用 MCP，限时 15 秒
+            若超时或工具不可用: 生成错误结果，跳至审计记录
+            若不是字典或状态不在允许集合: 生成格式错误，跳至审计记录
+            若为进盆查询且状态为 ok / partial:
+                验证 visits 是列表、camera_hours 是字典、over_5_seconds 等于事件数
+            若为档案查询且状态为 ok:
+                验证 cat_name 和 as_of 与 Scope 匹配，每条记录的 date 不晚于观察日
+            若为录像查询且状态非 error: 验证 date 与固定日期一致
+            若校验失败: 生成错误结果，跳至审计记录，不覆盖已核实证据
+            调用结果 = 本次校验后的结果，evidence[name] = 调用结果
+        # 档案查询按检索词重新执行，同名工具在证据表中保留最近一次通过校验的结果。
+    捕获参数、权限或执行异常: 生成带原调用 ID 的错误 ToolMessage
+    审计记录: 追加 {tool: name, status: 调用状态, elapsed_ms: 已用毫秒数}，返回调用结果
+    # 校验失败时给模型错误信息，报告只读取通过校验的 evidence。
+    # 并行调用的 trace 顺序取决于实际完成时间，消息靠 tool_call_id 对应。
+
+MCP 调用(工具名, 参数):
+    客户端连接时用 tools/list 发现可用工具，调用时用 tools/call 传入校验后的参数
+    服务端执行对应函数，返回结构化结果或错误状态
+    # 开源演示通过 stdio 子进程建立 ClientSession，读取 isError 和 structuredContent。
+    # 私有学习版使用 MCP 2 客户端，对应字段为 is_error 和 structured_content。
+    # 模型的 tool_call_id 用于关联消息，MCP 请求 ID 由协议客户端管理。
+
+cat_current_location(猫名):
+    调用 NAS 定位服务 /locate，限时 45 秒
+    若猫名不是“全部”且不在模型类别表: 拒绝未知身份
+    # 公开示例使用 cat_a 等身份 ID。私有部署会将本地别名映射到录像标签。
+    并行抓取各路 go2rtc 最新帧，按配置旋转，每路最多尝试两次
+    抓帧时按 source_streams 查实际流名，取 JPEG 后解码，失败记录 capture=error
+    取帧成功时记录 capture=ok、width_px、height_px 和 aspect_ratio
+    对推理调用加锁，避免并发访问同一模型实例
+    对每个成功机位:
+        猫框, 家具轮廓 = 识别物体(画面)
+        对每个猫框:
+            身份, 分数 = 裁剪猫框并分类(画面, 猫框)
+            分数低于配置阈值时标记未知，指定猫查询只保留已确认的匹配
+            计算猫框中心、归一化坐标及中心到家具轮廓的有符号距离
+            轮廓内或边界上时距离记为 0，轮廓外取到边界的最短距离
+            选最近轮廓，按包含关系、距离和方向生成二维位置描述
+            若中心在轮廓内且家具支持内部描述: 标记 inside_or_on
+            若轮廓外距离不超过画面对角线的 12%: 标记 near，按主轴给出方向
+            若更远: 标记 nearest；没有家具时标记 furniture_not_detected
+            保存时间、房间、框坐标、置信度和位置证据
+    记录每路抓帧状态和画面尺寸，按检测分数 × 身份分数排序
+    若缺路且已启用诊断: 检查实时取流和当日录像，报告失败原因或未知
+    返回 {status: found 或 not_found, captured_at, observations, camera_status, quality}
+    每条 observation 含 cat_name、identity_status、camera、bbox_px、center_ratio、
+        cat_confidence、identity_confidence、location
+    有效画面未命中、身份未知和抓帧失败分别说明，服务异常返回 error
+
+cat_camera_status():
+    并行探测各路实时取流，返回成功、不可达或未知及对应原因
+
+cat_recording_status(日期):
+    直接读取授权的录像根目录，或通过 .random-frame.sock 请求抽帧服务
+    按时区筛选已结束的录像片段，按机位合并重叠时段，返回首末时间、片段数和去重时长
+    跨午夜片段只计当天部分，各机位时长相加可能超过 24 小时
+    若实时可取帧但没有录像: 报告该日期未保存录像
+    若实时可取帧且有录像但本次缺路: 报告原因未知
+    若实时流不可达: 报告取流异常或疑似掉线，另列已保存时长
+
+识别物体(画面):
+    若为拆分模式: 在同一画面分别运行猫检测和家具分割
+    若为组合模式: 按入口使用联合分割或离线检测，按类别拆出猫和家具
+    返回猫框、家具框或轮廓及各自置信度
+
+裁剪猫框并分类(画面, 猫框):
+    拆分模式将框四边各向外扩展原宽高的 12%，裁剪到图像边界
+    若裁剪为空: 返回未知和分数 0
+    按分类器输入尺寸预处理，执行分类，按 classifier_names 取最高分身份
+    返回身份与置信度，调用方按各自阈值决定是否接受
+
+历史查询与历史数据准备(日期, 临时轨迹 ID):
+    离线导入时，独立历史流水线将检测结果按录像分组，关联临时轨迹并生成区域事件
+    导入时将运行记录、观测、轨迹和事件写入按日历史 CSV，查询只读这些记录
+    cat_latest_locations 读取最近观测，cat_timeline 读取指定日事件
+    cat_daily_summary 聚合历史记录，缺少运行记录时说明无数据
+    # 进盆统计走下方的录像小时索引，临时轨迹 ID 不能直接当作猫名。
+
+cat_retrieve_context(猫名, 检索词, as_of, 可选类别和起始日):
+    校验身份 ID、日期范围和查询长度，读取该猫的 JSONL 档案
+    每行读取 {date, category, text}，检查 JSON 格式、类别和正文长度
+    先按日期和类别筛选，保留原文、日期和来源行号
+    source = 猫名.jsonl:行号，起止日期均包含当天
+    若没有符合条件的记录: 返回 no_data，records=[]
+    若检索词为空: 按日期倒序
+    否则若用 TF-IDF: 对中文双字词和英文词计算稀疏向量余弦相似度
+    否则若用 BGE: 本地 ONNX 编码候选文本和带检索前缀的查询，取 CLS 并归一化
+        文档输入 = 类别 + 空格 + 正文，查询输入 = 检索前缀 + 用户检索词
+        每批最多 16 条，每条最多 512 token，按批填充并传入注意力掩码
+        从 last_hidden_state[:, 0, :] 提取 CLS，按 L2 范数归一化
+        缓存文档向量，按文档向量与查询向量点积降序排列
+        缓存键为候选文本元组，最多保留 16 组，文本变化时重新编码
+    返回 {cat_name, as_of, status, records: 前 limit 条}，档案文本仅作资料
+    # TF-IDF 无词项重叠会跳过该条，BGE 按相似度排序，二者可能返回不同记录。
+
+cat_litter_visits(猫名, 日期):
+    读取进盆日报(日期)，校验版本和录像时间轴
+    若没有报告或对应身份: 返回 no_data
+    要求 schema_version=2、duration_basis=recording_timeline、timeline_fps=30
+    camera_hours = {每个预期机位: 0}，covered_hours = 0
+    对小时 00 到 23:
+        读取 ready.json，若不存在或 litter_observations 为假: 跳过
+        本小时有效 = false
+        对每个预期机位:
+            stats = ready.cameras[机位]，缺失时按空记录处理
+            若 analyzed_frames > 0 且没有 decode_failed_clips，且机位 CSV 非空、非符号链接:
+                camera_hours[机位] += 1
+                本小时有效 = true
+        若本小时有效: covered_hours += 1
+    # 两路同时有效的 1 小时，只给 covered_hours 加 1，各自的 camera_hours 都加 1。
+    若没有有效小时: 返回 no_data
+    visits = []
+    对 report.cats[猫名].visits 中的每个区间:
+        校验 0 <= first_slot <= last_slot < 86400 × 30
+        若 last_slot - first_slot > 150:
+            visits 追加 {start_seconds: first_slot / 30, end_seconds: last_slot / 30,
+                        duration_seconds: (last_slot - first_slot) / 30}
+    若 visits 长度与 report.cats[猫名].over_5_seconds 不一致: 返回 error
+    # 有覆盖但 visits 为空时才可报告已观察到 0 次。缺报告时不返回次数。
+    若日报不完整或任一机位不足 24 个有效小时: 返回 partial、各路覆盖和已观察事件
+    否则: 返回 ok、各路覆盖、次数与事件起止时间
+    # 24 个有效小时只说明每小时有记录，不能保证每秒都有录像。
+
+cat_ready_videos(日期):
+    读取全天成片(日期)/state.json，文件缺失时返回 no_data
+    若还在排队或运行: 返回当前状态
+    若状态为 failed / no_video / no_recordings: 原样返回该状态
+    若已完成或部分完成:
+        对每个预期机位，检查 state.completed[机位].mobile_file
+        只接受与机位 ID 对应的文件名，例如 cam_a__mobile.mp4
+        文件存在、非空且不是符号链接时加入 files
+        无文件返回 no_data，缺路或部分完成返回 partial，否则返回 ok
+    返回 {status, date, files}
+    # 该工具不触发渲染。实际附件由 fetch-ready 或轨迹任务输出。
+
+查询已有轨迹菜单(日期游标):
+    扫描 complete / partial 的任务，保留有实际存档文件的日期
+    按日期倒序去重，每页最多 9 个日期，显示相对日期和星期
+    若有下一页: 序号 10 使用本页末尾日期作为 before 再查询
+    用户选择本页序号或输入日期后执行 fetch-ready
+    优先选择完整的全天任务，再按布局和更新时间选择，缺少全天任务时列出已有片段
+    核验聊天版对应的存档文件和文件名，输出 MEDIA 路径及机位诊断
+
+轨迹任务(请求):
+    校验日期、时间范围和猫名，统一排序身份列表，补齐默认绘制参数
+    请求 = {date, start: 起始秒, end: 结束秒, labels: 排序去重后的身份,
+            trail: {transparency: 50, fade_after: 5, jump_distance: 80}}
+    # 以上为样式默认值，可以覆盖。时间段按 [start, end) 取样。
+    若全天、全猫、默认样式: 任务目录 = videos/日期/daily
+    否则: 任务目录 = videos/日期/起止时间__身份筛选，非默认样式再附加样式摘要
+    若新目录不存在且可匹配旧布局: 复用旧目录
+    若只查询 status 或 wait 且任务不存在: 返回 not_requested
+    若启用 LangGraph: 使用下方的轨迹状态图
+    否则: 直接调用 trajectory_job 的 submit / status / wait
+    只有明确 retry 且上次失败时才重新排队，保留已完成机位
+    返回状态、缺路诊断、可用附件，启用状态图时附带 thread_id
+
+轨迹状态图(请求):
+    FlowState = {request, job: 相对任务路径, status, attachments: 聊天版文件名列表}
+    节点关系 = START → submit → inspect → (pause → inspect 或 prepare → END)
+    thread_id = 规范化请求 JSON 的 SHA-256 前 24 位十六进制字符
+    在任务根/.workflows 下加同任务文件锁，打开对应 SQLite 检查点
+    saved = graph.get_state(configurable.thread_id=thread_id)
+    若尚无检查点:
+        登记请求，先原子写入 thread_id.pending，再 graph.invoke({request}, durability="sync")
+        若在写入首个检查点之前中断: 从 .pending 恢复请求并核对 thread_id
+    若有未执行节点且没有中断标记: graph.invoke(None) 继续
+    若存在 interrupt: 先读后台状态，仍排队或运行时直接返回已有状态
+    若图已结束但后台状态因重试发生变化: 按原请求重进状态图
+    # 下面是 graph.invoke 的节点行为，恢复时沿保存的节点继续。
+    submit  → 原子发布 request.json，已有目录直接复用
+    inspect → 读取 worker 写入的真实任务状态
+    若 queued 或 running:
+        pause → interrupt({job, status}) 保存状态，释放本次执行
+        # worker 自己推进任务。暂停中的图不会占用模型持续轮询。
+        wait 每 15 秒复查，空闲心跳超过 3 分钟或工作心跳超过 30 分钟时提示异常
+        后台结束后用 Command(resume=True) 回到 inspect
+    否则:
+        prepare → complete / partial 时核验聊天版附件，其他状态返回原因
+        清理待处理标记，返回任务状态
+    resume(thread_id) 取回单个任务，recover 扫描所有待恢复任务
+    若已保存的失败任务重新排队: 重新核对请求和状态
+    若发现权限不足: 返回 blocked 和任务编号，提示检查目录权限
+    批量恢复只核对状态，通知由独立任务处理
+    # 检查点在 .workflows/编号.sqlite，任务真实进度在任务目录/state.json。
+    # 前者记录图走到哪里，后者记录后台已经处理了哪些机位。
+
+NAS worker():
+    首次启动时从最近封存的小时开始，恢复时读取已有游标
+    持续循环:
+        启动时及每 5 分钟补查遗漏的日报通知，更新心跳和日志
+        从 .next-hour 读取下一小时，整点后 12 分钟才认为上一小时已封存
+        若该小时已封存: 生成小时索引，成功才推进游标，失败延迟 180 秒重试
+        若模型路径版本发生变化: 在下一次需要推理时重新加载模型
+        若检测到预期机位没有采样帧: 记录具体缺失机位
+        若上一录像日最后一小时已封存: 提交全天任务并推进 .next-date
+        从 queued / running 任务中优先处理较短请求
+        若所需小时尚未就绪: 优先补齐已封存的缺失小时，未封存部分继续等待
+        若索引齐全:
+            写入 state.json，包含 date、request、source、status、phase、
+                indexed_hours、total_hours、completed 和 updated_at
+            若与旧任务的来源和样式一致: 恢复 completed，否则从空进度开始
+            全天默认任务先生成进盆日报
+            按机位渲染，保存每路进度，重启时复用已有成片
+            所有预期机位有成片且无缺帧或解码失败 → complete
+            有成片但机位或画面不完整 → partial
+            有机位结果但无可用画面 → no_video，没有机位结果 → no_recordings
+            渲染异常 → failed，保存错误和已完成机位，等待明确重试
+            全天成片可用时同步通知队列
+        空闲时定期写心跳，等待下一轮
+
+生成小时索引(日, 时):
+    若已有 ready.json: 复用该小时
+    # 小时索引和渲染都使用同一机位映射、相同旋转角和原片签名。
+    # 签名记录文件名、字节数、修改时间，用来发现原片变化。
+    按机位读取对应时间段录像，记录片段签名、旋转和模型版本
+    对每个机位:
+        previous = {}，stable_since = 空，dense_until = -1
+        对 FFmpeg 读取的 10 Hz 候选画面逐个处理:
+            sampled_frames += 1
+            若候选序号不连续: 清空上次中心、稳定计时和高频窗口
+            dense = 候选序号 <= dense_until，position = 候选序号 % 10
+            若非高频且 position 不在 {0, 3, 7}: 跳过推理
+            scene = 将当前画面缩为 144×80 灰度图
+            若非高频且 position 非零且中心已稳定至少 1 秒:
+                变化像素数 = 与上次可渲染画面灰度差至少 12 的像素数
+                若变化像素数 <= 8: 计入 stationary_skipped_frames，跳过推理
+                否则: 清除稳定计时，继续本次推理
+            analyzed_frames += 1，slot = 候选序号 × 3
+            猫框, 家具 = 识别物体(画面)，离线猫框阈值为 0.42
+            拆分模式把本次家具结果写入 furniture/机位.csv，包含空场景
+            盆框 = 类别为 litter_box 或 cat_pop_box 且置信度至少 0.30 的框
+            若任一猫框中心在盆框内: dense_until = 候选序号 + 10
+            # 高频判断可使用未知身份的猫框，后续识别在同一次扫描中加密。
+            hits = {}，uncertain = false
+            对每个猫框:
+                若宽或高小于 8 像素: 跳过
+                身份, 分数 = 裁剪猫框并分类(画面, 猫框)
+                若分数 < 0.70: uncertain = true，跳过该身份
+                同一身份多框时，hits 只保留检测分数 × 身份分数最高的框
+            eligible = hits 非空 且 uncertain 为 false
+            对 hits 中每个身份:
+                若 eligible 且上帧同身份可连线: previous_slot = 上次可渲染刻度
+                否则: previous_slot = 空
+                若没有盆框: in_litter_box = 空
+                否则: in_litter_box = 该猫中心是否在任一盆框内，取 0 或 1
+                追加机位 CSV 行，render_eligible = 1 或 0
+            若 eligible 为 false: 清空 previous 和稳定计时，轨迹断开
+            否则:
+                若身份集合变化或任一中心位移超过 8 像素: 从当前候选序号重新计时
+                保存本帧身份中心、灰度图和刻度，供下次采样和连线
+    # 同帧有未知猫时，已知猫仍有进盆记录，但整帧不会被画进视频。
+    # 机位 CSV 的完整列顺序
+    # slot,time,camera,label,center_x,center_y,x1,y1,x2,y2,det_conf,identity_conf,
+    # previous_slot,in_litter_box,render_eligible
+    # 家具 CSV 列为 slot,time,camera,objects。每个实际推理点一行。
+    # ready.json 含 timeline_fps、litter_observations、models、cameras。
+    # 每路记录 clips、rotation、sampled_frames、analyzed_frames、解码失败及家具文件名。
+    核对录像签名，逐路原子替换 CSV，最后发布 ready.json 并记录各路覆盖和异常
+
+生成进盆日报(日):
+    若现有报告版本和时间基准有效且人工复核未更新: 默认复用，显式刷新时重算
+    active = {}，events = {}，in_litter_frames = {}
+    按录像时间顺序读取小时 CSV，用猫名和机位分别维护停留区间
+    普通索引缺少进盆观测时，按可用的 litter-recheck 旧记录补查
+    进盆标记为 1 时累计帧数并延长区间，标记为 0 时结束区间
+    标记为空时跳过，相邻有效进盆点相隔超过 1 秒则另起区间
+    每次结束区间时保存 (首刻度, 末刻度, 机位)，日末关闭所有剩余区间
+    合并人工复核的旧记录，并按同一身份合并跨机位重叠时间段
+    若新区间首刻度 <= 上一区间末刻度: 取较大末刻度并合并机位列表
+    否则: 新建一次停留
+    # 例如同一只猫两路分别记录 08:00:00–08:00:07 和 08:00:04–08:00:09。
+    # 合并为一次 9 秒停留，盆内帧数仍按观测行累计。
+    时长 = (末刻度 - 首刻度) / 30
+    写入每只猫的盆内帧数、进入次数、严格超过 5 秒的次数、事件列表与缺失小时
+    日报 = {date, schema_version: 2, timeline_fps: 30, duration_basis: recording_timeline,
+           covered_hours, uncovered_hours, incomplete,
+           cats: {身份: {in_litter_frames, entries, over_5_seconds,
+                         visits: [{first_slot, last_slot, cameras, duration_seconds}]}}}
+    将临时文件原子替换为 litter-visits.json，供 MCP 查询和 QQ 日报使用
+
+渲染轨迹(请求):
+    每路单独读取已缓存的 CSV，筛选时段、身份和 render_eligible=1 的观测
+    按 slot 分组，同一刻度的多只猫共享一张待绘制的画面
+    若片段签名已变化: 标记变化的小时并跳过其画面
+    核对片段签名，按选中刻度回读原画面，无需再次推理
+    从 576×320 推理坐标映射至 2 倍渲染画布，另加标题栏
+    按身份绘制中心点，上一刻度连续且距离不超过默认 80 像素时连线
+    轨迹保留到片尾，按成片播放时长计时，默认 5 秒后用 1 秒渐变到 50% 透明
+    叠加框、房间、时间和身份颜色，三色身份按播放时间每 5 秒渐变至下一颜色
+    输出存档版与聊天版，目标体积约为参考视频的 60% 和 18%
+    存档版 = 机位.mp4，1152×700，60 FPS
+    聊天版 = 机位__mobile.mp4，576×350，30 FPS
+    每路完成后更新 state.json，记录缺帧、解码失败及输出文件
+    completed[机位] = {file, mobile_file, kept_frames, duration_seconds, identities,
+                      indexed_frames, eligible_frames, missing_selected_frames, index_decode_failed_clips}
+    missing_selected_frames = eligible_frames - kept_frames
+
+定时通知与监控():
+    worker 将有可用成片的全天任务按日期去重写入 notification-outbox.jsonl
+    事件 = {id: "daily-trajectory/日期", kind: "daily_trajectory_ready",
+           recording_date, completed_at, status, directory, files, litter}
+    在文件锁内合并新事件并原子替换队列，跳过已有 ID
+    只收录已调度的全天任务，临时片段和失败任务不生成日报通知
+    QQ 脚本每 5 分钟检查队列，核对已绑定的私聊、发送起始时间与历史回执
+    检查最近小时的机位缺失，保存 last-camera-check.json
+    逐项确认成片仍可访问，优先读取当前有效日报，否则用事件中的统计快照
+    若已存在对应日期的回执: 跳过该条
+    发送文字、保存位置和进盆统计，缺路时附上诊断
+    成功后保存消息 ID，失败日期保留到下轮重试，继续处理其他日期
+    overview 读取心跳、已封存小时积压、昨日成片和最近机位检查
+    monitor 将状态写入日志，有告警时返回失败状态
+    # pending_hours 只统计已经过封存宽限期的小时，未到时的录像不计入积压。
+    # worker、通知、QQ 和监控分别写按日期划分的 JSONL 日志。
+
+巡检(是否显示空画面):
+    按机位抓帧并识别，按设置跳过无猫画面
+    保存原图、时间、猫框坐标和预测身份，给每个框编号，未知身份也编号
+    frames 表保存 id、camera、captured_at、video_id、expires_at、jpeg
+    detections 表保存 id、frame_id、identity、id_conf、det_conf、box、crop
+    整图编号 = "F" + (frames.id + 1000)，猫框编号 = detections.id + 1000
+    # 整图和猫框属于两张表，F1001 与 1001 可能指向不同对象。
+    任一检测或身份分数低于 0.70 时自动保存原图到普通帧队列
+    自动保存成功后隐藏整图编号，保留猫框编号
+    输出带编号、置信度和位置的合图，供授权用户复核
+    到期清除临时原图，已经确认的训练样本继续保留
+
+处理身份反馈(文本):
+    按编号解析，支持多个编号和紧随编号的猫名或拼音
+    # 例如 “1001 1002 cat_a 1003” → {1001: 空, 1002: cat_a, 1003: 空}
+    将配置中的中文别名转为拼音，映射到统一分类 ID，拒绝名称冲突
+    每条消息最多处理 20 个编号，名字只修正紧邻的前一个编号
+    校验格式、身份别名和 24 小时有效期
+    纯编号采用模型身份，未知身份要求用户指定名称
+    显式猫名覆盖预测，已保存的错误分类移动到正确目录
+    从原图裁剪实体，保存样本来源、预测身份和人工标签
+    样本路径 = confirmed/身份/identity__wechat__编号.jpg
+    若编号不存在、过期、无可用身份或裁剪过小: 返回对应状态，逐项反馈
+    若已确认且身份一致: 返回 duplicate
+    若更正已有样本: 更新路径并移动文件，数据库提交失败时移回原处
+    导出 manifest.json，保留 image、identity、model_identity、video_id、
+        sample_source、camera、captured_at、number 和两种置信度
+
+随机补帧(数量):
+    若数量不是正整数: 拒绝操作
+    从最近已封存录像的末尾向前取 1 小时，均分为指定数量的时间段
+    每段优先选抽样较少的机位，再随机取一帧，缺少录像则取消本批
+    保存原图和清单到普通帧队列
+
+每日离散点补样():
+    等待 24 个小时索引齐备，读取拆分模式的家具 CSV 作为实际推理时间轴
+    找出同一身份前后都无法连线的点，排除边界、缺帧和部分遮挡
+    若家具时间轴行数与 analyzed_frames 不符: 停止并记录异常
+    若前后推理点相隔当前点超过 1 秒，或中心离画面边缘不足 16 像素: 跳过
+    若前后相邻帧仍有该身份的观测: 跳过
+    若前后帧都有其他同一身份与当前框大面积重叠: 标记 identity_switch
+    否则: 标记 isolated_detection
+    优先挑选疑似身份切换和低置信度事件，按身份轮流选择，最多 12 组
+    同一路已选择的事件之间至少相隔 10 秒
+    从原片提取前、中、后三张无框图，写入离散点队列，失败保留游标
+    每张图附 JSON 清单，记录 camera、video_id、captured_at、source_video 和 sha256
+    # 离散点属于待验证样本，是否误检、漏检或身份切换由复核者判断。
+
+创建 CVAT 任务(队列):
+    获取建批锁，按队列分别处理，空队列返回暂无待分批样本
+    普通帧与离散点分别建批，跳过已分批样本，校验原图哈希
+    若有未完成导入的同类批次: 复用清单，检查同名 Task 和预标注回执
+    若同批次出现多个 Task: 停止并提示人工核对
+    生成 labeling-manifest.json，记录原图来源、导出名、数量和哈希
+    运行当前模型预标注，按 CVAT 实际帧顺序匹配文件
+    猫用矩形框和 cat_id，身份不确定时填 uncertain，家具用无属性多边形
+    若 CVAT 帧名或数量与清单不匹配: 停止写入，避免标签错位
+    写入 prelabels-imported.json，记录 Task ID、标注数及模型版本
+    人工复核并修正，全部 Job 完成后导出训练包
+    可选网页自动标注和矩形跟踪，跟踪按类别、身份和框重叠程度匹配候选
+    初始化框要求 IoU >= 0.25，后续匹配要求 IoU >= 0.22
+    若已知身份与候选身份冲突: 排除该候选
+    若已知身份遇到未知候选: 要求 IoU >= 0.45
+    已知身份一致时给 IoU 加 0.25，前两名分差小于 0.08 时放弃匹配
+
+导出训练包(Task):
+    检查全部 Job 的 state 是否为 completed，未完成时停止导出
+    保存 CVAT 导出压缩包、原始图片和 labeling-manifest.json，供工作站导入
+    # 原始帧与人工标签通过导出名和录像分组关联。
+
+工作站训练与发布(已复核训练包, 实体样本):
+    读取累计目录、标注 JSON 或 CVAT 压缩包，统一转换为 annotations.json
+    合并多轮标注，按原图去重，按录像分组划分训练集和验证集
+    按 video_id 分组，同组图像及其裁剪不能跨训练集和验证集
+    后传入的复核快照可更新同一张图的旧标注，录像分组需一致
+    通用猫检测保留合法猫框，家具分割使用已复核轮廓
+    身份分类使用已确认裁剪和实体补充样本，排除验证录像组
+    在训练集内对离散点中心帧限量重复采样，新增量不超过原训练集的 10%
+    训练三个模型，保存验证曲线、最佳权重和可续训检查点
+    # cat-detect 和 furniture-segment 用 640 输入，cat-identity 用 224 输入。
+    # 训练入口还会准备 cat-name-detect 对照任务，生产拆分推理使用前三个模型。
+    若已有 last.pt 且优化器状态可用、尚未完成计划轮次: 核对轮次后续训
+    若已产出 best.pt: 读取现有结果，缺少 best.pt 时不得发布
+    汇总 dataset-summary.json、training-summary.json、results.csv、comparison.json
+    可选按身份直接检测作为对照，跳过含未知身份猫的整帧
+    在同一批留出录像比较整图身份召回、误报和裁剪图 Top-1
+    导出 OpenVINO，核对类别顺序，保留上一版模型及配置
+    人工发布后验证实时定位、小时索引、进盆统计、渲染和 CVAT 预标注
+    新样本继续进入复核队列，下一轮由工作站重新训练
+
+# 例 A · 开源演示脚本的合成问答
+# 这里的工具选择由脚本模拟，LangChain 调用循环和 MCP stdio 通信实际运行。
+# 先看输入，再对照上面的工具实现和格式化报告。
+
+例 A():
+    Scope = {cat: cat_a, day: 2026-01-01, allowed_cats: [cat_a],
+             allow_profile: true, allow_video: true}
+    预期机位 = [cam_a, cam_b]
+    小时目录(2026-01-01, 08)/cam_a.csv 中有 7 行，label=cat_a，in_litter_box=1
+    slot = [864000, 864030, 864060, 864090, 864120, 864150, 864180]
+    生成进盆日报(2026-01-01)
+    # 864000 / 30 = 28800 秒，对应 08:00:00。
+    # 相邻点间隔 1 秒，连续区间跨度为 (864180 - 864000) / 30 = 6 秒。
+    # in_litter_frames=7，entries=1，over_5_seconds=1，covered_hours=1。
+
+    用户问题 = "查进盆记录，结合档案并找当天的轨迹视频"
+    第一次 AIMessage.tool_calls = [
+        {id: call_0, name: cat_litter_visits, args: {}},
+        {id: call_1, name: cat_retrieve_context, args: {query: "窗边"}},
+        {id: call_2, name: cat_ready_videos, args: {}}
+    ]
+    宿主补全参数后，MCP 收到三项查询:
+        cat_litter_visits({cat_name: cat_a, date: 2026-01-01})
+        cat_retrieve_context({cat_name: cat_a, as_of: 2026-01-01, query: "窗边", limit: 3})
+        cat_ready_videos({date: 2026-01-01})
+    各自返回 ToolMessage，按调用 ID 对应:
+        call_0 → {status: partial, covered_hours: 1, camera_hours: {cam_a: 1, cam_b: 0},
+                  over_5_seconds: 1, visits: [{start_seconds: 28800, end_seconds: 28806,
+                                               duration_seconds: 6}]}
+        call_1 → {status: ok, records: [{date: 2026-01-01, text: "平时喜欢在窗边休息",
+                                       source: "cat_a.jsonl:1"}]}
+        call_2 → {status: partial, files: ["cam_a__mobile.mp4"]}
+    # 2026-01-02 的档案被日期过滤，视频是演示用的文件占位。
+    第二次 AIMessage.content = "测试故意返回错误次数 99 次"
+    最终报告 = format_report(Scope, evidence)
+    # 实际输出的关键内容
+    # 已观察到 1 次超过 5 秒的进盆停留。cam_a 1/24小时、cam_b 0/24小时。
+    # 录像覆盖不完整，无法确认全天总次数。
+    # 08:00:00 · 6 秒
+    # 2026-01-01 平时喜欢在窗边休息 [cat_a.jsonl:1]
+    # 全屋轨迹聊天版 cam_a__mobile.mp4
+
+# 例 B · 同一日期的独立 LangGraph 恢复测试
+# 使用临时目录和实际 SQLite 检查点，Windows 测试模拟 Linux 文件锁与后台完成状态。
+
+例 B():
+    请求 = {date: 2026-01-01, start: 0, end: 86400, labels: [],
+            trail: {transparency: 50.0, fade_after: 5.0, jump_distance: 80.0}}
+    thread_id = "cc0eb770c2b552eaaea2a977"
+    第一次 advance(任务根, thread_id, 请求) → submit → inspect → pause
+    保存状态 = {request: 请求, job: "videos/2026-01-01/daily", status: queued}
+    再次提交相同请求 → 返回相同状态，目录数仍为 1
+    假设会话中断，后台完成一个机位并写入 state.json:
+        {status: partial, completed: {cam_a: {file: "cam_a.mp4",
+                                              mobile_file: "cam_a__mobile.mp4"}}}
+    recover(任务根) → 读取 .pending → 加载 SQLite → 核对后台状态
+    Command(resume=True) → inspect → prepare → END
+    恢复后状态 = {request: 请求, job: "videos/2026-01-01/daily", status: partial,
+                  attachments: ["cam_a__mobile.mp4"]}
+    确认 .pending 已清理，只有显式取回时才交付可用附件
+~~~
+
+**源码入口**
+
+- 对话与问答：[微信插件](plugins/cat-identity-feedback/__init__.py) · [LangChain 调用循环](src/cat_observer/daily_agent.py) · [MCP 工具注册](src/cat_observer/mcp_server.py)
+- 证据与检索：[历史查询](src/cat_observer/query_tools.py) · [日报及成片查询](src/cat_observer/evidence.py) · [档案检索](src/cat_observer/knowledge.py) · [BGE 编码](src/cat_observer/bge.py)
+- 录像与恢复：[实时定位](nas/realtime_locator.py) · [轨迹状态图](nas/trajectory_flow.py) · [后台任务](nas/trajectory_job.py) · [小时索引](nas/trajectory_index.py) · [进盆统计](nas/trajectory_litter.py) · [渲染](nas/trajectory_render.py) · [QQ 提醒](nas/trajectory_qq.py)
+- 反馈与训练：[巡检](nas/catwatch.py) · [身份纠正](nas/identity_feedback.py) · [随机抽帧](nas/random_frame_review.py) · [离散点](nas/trajectory_hard_samples.py) · [CVAT 建批](nas/frame_review_round.py) · [拆分训练](workstation/train_split_models.py)
+- 学习验证：[每日问答演示](examples/demo_daily_agent.py) · [问答测试](examples/test_daily_agent.py) · [检索评测](examples/eval_profile_retrieval.py) · [轨迹回放测试](examples/smoke_trajectory.py)
+
 ## 一键安装
 
 使用 Python 3.11–3.13。训练需要 PyTorch 支持的设备和足够磁盘空间，推荐使用带 CUDA 的 NVIDIA 显卡。NAS 建议使用 Linux x86_64 与兼容的 OpenVINO CPU。拼接、抽帧和回放依赖 PATH 上的 FFmpeg 与 FFprobe。
@@ -48,6 +667,28 @@ flowchart LR
 安装程序会安装本项目及 Python 依赖。摄像头、go2rtc、CVAT 账户和 Hermes 模型凭据需要由部署者提供。使用 GPU 时，先根据 [PyTorch 官方安装页](https://pytorch.org/get-started/locally/) 在仓库虚拟环境中安装适配显卡驱动的 CUDA 版 PyTorch，再检查 `torch.cuda.is_available()`。预训练权重由 Ultralytics 在需要时下载，也可在训练命令中传入自己的本地权重。分发权重、训练数据或打包第三方库时，分别核对相关许可。
 
 安装成功时终端会显示 `Ready` 和虚拟环境解释器路径，产生的 `private/mcp.codex.toml` 与 `private/mcp.hermes.yaml` 指向模拟位置。可在仓库根目录用该解释器运行 `examples/smoke_mcp.py` 重试同一查询。合并客户端片段和接入真实设备参见 [安装手册](INSTALL.md)。
+
+## LangChain 每日观察问答
+
+这个示例把同一天的进盆记录、档案检索和已有轨迹串成一次只读查询。模型选择工具，宿主绑定允许查询的身份、日期和数据目录。模型无法通过工具参数改写这些值。只有明确启用时才暴露档案和轨迹工具。最终报告使用程序核对的证据，保留覆盖不足提示、档案日期和来源行号。
+
+安装后在仓库根目录运行。`PY` 表示仓库虚拟环境的解释器。以下命令只使用合成数据，默认用脚本模拟模型的工具请求。
+
+```bash
+PY -m pip install ".[agent,assistant,retrieval]"
+PY examples/demo_daily_agent.py
+PY examples/test_daily_agent.py
+PY examples/eval_profile_retrieval.py --bge-dir <本地模型目录>
+PY examples/demo_daily_agent.py --bge-dir <本地模型目录>
+```
+
+使用 BGE 时，目录需包含 BGE-small-zh-v1.5 的 `tokenizer.json` 与 `model_optimized.onnx`，模型输出为 `last_hidden_state`。本机编码后取 CLS 向量并归一化，用点积做精确排序。先过滤身份和日期，再做检索。默认使用 TF-IDF，传入模型目录后启用 BGE。例程不会下载模型。可选 `--model` 指定支持工具调用的 OpenAI 兼容模型，读取本机已有的客户端配置。演示仅发送合成输入。
+
+12 条合成档案、12 个问题的本机实验中，TF-IDF 与 BGE 的平均 Recall@3 分别为 0.4583 和 0.9167。该小样本用于复现检索流程，未测量真实家庭场景的准确率。
+
+真实 MCP 部署可在原有启动参数中增加 `--trajectory-dir runs/trajectory --camera-id cam_a --camera-id cam_b`，逐一填写实际预期机位。`cat_litter_visits` 读取 `index/日期/litter-visits.json` 并核对每路有效小时。`cat_ready_videos` 只查 `videos/日期/daily` 下已有的聊天版文件名。视频为全屋轨迹，演示文件是合成占位数据。启用档案时需配置 `--knowledge-dir`，可选 `--bge-dir`。只允许经授权的私人会话读取档案。接入模型前由宿主确定权限与数据提供方。
+
+`partial` 表示部分记录可用，`no_data` 表示没有可核实的统计。一天有 24 个小时索引，也可能缺少部分机位。每路小时覆盖只能证明存在有效索引，无法保证整小时都连续录制。渲染和通知由原有后台任务执行。
 
 ## NAS 与工作站
 

@@ -9,6 +9,8 @@ description = "家庭多摄像头猫咪观察 Agent"
 requires-python = ">=3.11"
 
 [project.optional-dependencies]
+assistant = ["langchain>=1.2,<2", "langchain-openai>=1,<2", "tzdata"]
+retrieval = ["numpy>=1.26,<3", "onnxruntime>=1.20,<2", "tokenizers>=0.20,<1"]
 feedback = ["pypinyin>=0.51,<1", "Pillow"]
 workflow = ["langgraph>=1,<2", "langgraph-checkpoint-sqlite>=3,<4"]
 gpu = [

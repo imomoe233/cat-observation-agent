@@ -53,7 +53,7 @@ def rank(records: list[dict], query: str) -> list[dict]:
 
 
 def retrieve(directory: Path, cat_name: str, *, query: str = "", category: str | None = None,
-             start_date: str | None = None, as_of: str | None = None, limit: int = 5) -> dict:
+             start_date: str | None = None, as_of: str | None = None, limit: int = 5, ranker=rank) -> dict:
     """按身份和时间过滤，返回原文及行号。空查询按时间倒序。"""
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", cat_name) or (category is not None and category not in CATEGORIES):
         raise ValueError("请指定已知猫名和有效类别")
@@ -85,6 +85,6 @@ def retrieve(directory: Path, cat_name: str, *, query: str = "", category: str |
                                     "source": f"{source.name}:{number}"})
     records.sort(key=lambda row: row["date"], reverse=True)
     if query.strip():
-        records = rank(records, query)
+        records = ranker(records, query)
     return {"cat_name": cat_name, "as_of": end.isoformat(), "status": "ok" if records else "no_data",
             "records": records[:limit]}

@@ -30,6 +30,8 @@ Use cat_current_location for live questions and cat_timeline or cat_daily_summar
 
 ## 录像轨迹与猫砂盆
 
+在已授权的私人会话中，用户询问进盆停留次数时优先调用 `cat_litter_visits`，传入已确认的猫名与录像日期。依据 `over_5_seconds` 和 `visits` 报告超过 5 秒的停留及发生时间。按 `camera_hours` 说明各路小时覆盖。`partial` 仅报告观察到的次数，`no_data` 不报次数。若未注册该工具，按已有日报核对。用户请求已有全屋轨迹时可用 `cat_ready_videos` 查询聊天版文件名，实际取回继续使用原有轨迹入口。
+
 用户选 10 时执行 `PY nas/trajectory_job.py list-ready`，显示返回的 `menu`。每页最多九个日期，按本页序号选日期。出现下一页提示时用最后一个日期作为 `--before`。用户也可手动输入日期。执行 `PY nas/trajectory_job.py fetch-ready YYYY-MM-DD --mobile-only` 读取现有成片。
 
 通过微信或 QQ 发送轨迹时，给 `submit`、`status`、`wait` 或 `fetch-ready` 加 `--mobile-only`，只发送返回的 `MEDIA:` 聊天版，每路一次。旧成片缺少聊天版时提供 NAS 文件位置。QQ 自动日报只发文字和保存路径。
